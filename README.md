@@ -71,6 +71,8 @@ app reports a rate limit (HTTP 429) after its automatic retry, wait a minute and
 |---|---|
 | GUI (Swing) | `java -jar build/libs/mealplanner.jar` (or `./gradlew run`) |
 | CLI (interactive) | `java -jar build/libs/mealplanner.jar cli` |
+| CLI (commands from a file) | `java -jar build/libs/mealplanner.jar cli --script samples/cli-basic.txt` |
+| CLI (commands from standard input) | `java -jar build/libs/mealplanner.jar cli --script - < samples/cli-basic.txt` |
 | Provider check | `java -jar build/libs/mealplanner.jar llm-check` |
 
 Run the commands from the project folder so `.env`, `data/` and `samples/` are found. Use `--data DIR` to choose
@@ -98,6 +100,35 @@ mealplanner> quit
 ```
 
 Type `help` for every command. Recipes and plans have short aliases (`R01`, `P01`) shown in lists.
+
+### CLI input methods
+
+The CLI reads the same commands in three ways:
+
+1. **Typed interactively:** `java -jar build/libs/mealplanner.jar cli`, then one command per prompt.
+2. **From a command file:** `cli --script FILE`. Each line is one command, written exactly as you would type it;
+   blank lines and lines starting with `#` are skipped. Every command is echoed after `mealplanner>` so the
+   output reads as a transcript. A preview is saved only by a later `accept` line; anything still unaccepted when
+   the file ends is discarded.
+3. **From standard input:** `cli --script -` reads the commands from a pipe or redirect, for example
+   `cat samples/cli-agent.txt | java -jar build/libs/mealplanner.jar cli --script -`. Plain `cli < FILE` also
+   works, but it prints only the prompts, not the commands.
+
+Script runs end with `Script finished: N command(s), M with errors.` and set the exit code: `0` = every command
+succeeded, `1` = at least one command failed, `2` = the file could not be read. Recipes can also come from a
+JSON file with `recipe import --file samples/lentil-soup.json`.
+
+Two ready-made command files are included (use a new `--data` folder so your normal data is not changed):
+
+```bash
+# Deterministic features F01-F04 and F09, no API key needed
+java -jar build/libs/mealplanner.jar cli --data data/script-demo --script samples/cli-basic.txt
+
+# The AI agent (F05, F06) and the shopping list (F10); needs GEMINI_API_KEY in .env
+java -jar build/libs/mealplanner.jar cli --data data/agent-demo --script samples/cli-agent.txt
+```
+
+With Gradle: `./gradlew run --args="cli --data data/agent-demo --script samples/cli-agent.txt"`.
 
 ## Features
 
@@ -153,7 +184,8 @@ recipes for a no-repeat plan). Nothing is replaced with a canned response.
 - `data/logs/agent.log` records each model call: task, duration, outcome and token counts. It never stores
   prompts or keys.
 - `samples/` contains `lentil-soup.json` (valid), `invalid-recipe.json` (unknown ingredient, negative quantity) and
-  `malformed-recipe.json` (broken JSON), for demonstrating import and its errors.
+  `malformed-recipe.json` (broken JSON), for demonstrating import and its errors, plus the CLI command files
+  `cli-basic.txt` and `cli-agent.txt` (see [CLI input methods](#cli-input-methods)).
 - To start fresh, close the app and delete the `data/` folder.
 
 The `data/` folder is ignored by Git.
@@ -165,7 +197,7 @@ The `data/` folder is ignored by Git.
 ```
 
 JUnit tests cover arithmetic (scaling and shopping totals), copy independence, constraints, atomic persistence,
-stale and consumed proposals, the CLI, the Gemini adapter (against a local fake server) and the agent workflow
+stale and consumed proposals, the CLI (interactive, command-file and standard-input modes), the Gemini adapter (against a local fake server) and the agent workflow
 (with a scripted test model). Full deterministic testing and agent validation are planned for Stage 3.
 
 ## Project layout
