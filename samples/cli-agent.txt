@@ -1,0 +1,32 @@
+# MealPlanner CLI command file - AI agent features (needs GEMINI_API_KEY in your local .env file).
+#
+# Run it from the project folder, in a new --data folder so the plan below is saved as P01:
+#   java -jar build/libs/mealplanner.jar cli --data data/agent-demo --script samples/cli-agent.txt
+#
+# Each agent command makes several Gemini calls (the agent reads the profile and pantry, searches
+# recipes, checks its plan, then answers). On the free tier the app may wait briefly if it is
+# rate limited. Without a key the agent lines report "AI unavailable" and the exit code is 1.
+
+# F01 and F02 - context the agent will read
+profile set --diet vegetarian --servings 2 --max-minutes 30 --exclude none
+pantry set --ingredient lentils --quantity 400
+pantry set --ingredient spinach --quantity 200
+
+# F05 - AI recommendations from the stored recipes
+agent recommend --request "Use my lentils and keep meals under 30 minutes"
+
+# F06 - AI meal plan; 'accept' saves it as P01
+agent plan --start 2026-11-23 --days 2 --slots dinner --servings 2 --no-repeat --request "simple meals"
+accept
+plan show --plan P01
+
+# F10 - shopping list for the saved plan
+shopping generate --plan P01
+
+# Optional extra AI steps - remove the '#' to run them (more Gemini calls):
+# agent revise --plan P01 --request "Replace day 2 dinner with a lentil dish"
+# accept
+# agent substitute --recipe R03 --ingredient milk --request "Use a vegan alternative"
+# reject
+
+status

@@ -1,0 +1,31 @@
+# MealPlanner CLI command file - deterministic features only (no API key needed).
+#
+# Run it from the project folder (a new --data folder keeps your normal data untouched):
+#   java -jar build/libs/mealplanner.jar cli --data data/script-demo --script samples/cli-basic.txt
+# or pipe it in through standard input:
+#   java -jar build/libs/mealplanner.jar cli --data data/script-demo --script - < samples/cli-basic.txt
+#
+# One command per line, written exactly as in the interactive CLI. Lines starting with # are comments.
+# A preview is saved only by a later 'accept' line; anything left unaccepted is discarded at the end.
+
+# F01 - preferences
+profile set --diet vegetarian --servings 2 --max-minutes 30 --exclude none
+profile show
+
+# F02 - pantry
+pantry set --ingredient lentils --quantity 400
+pantry set --ingredient spinach --quantity 200
+pantry show
+
+# F03 - import a recipe from a JSON file, then save the preview
+recipe import --file samples/lentil-soup.json
+accept
+
+# F04 - search the stored recipes
+recipe search --ingredient lentils --max-minutes 30
+
+# F09 - scale a recipe to 6 servings, then save the variant
+recipe scale --id R01 --servings 6
+accept
+
+status

@@ -2,8 +2,13 @@ package mealplanner.ui.cli;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
@@ -46,6 +51,7 @@ public class PlannerCLI {
     private final LoggingLLMClient llm;
     private PrintStream out;
     private Proposal pending;
+    private int failures;
 
     public PlannerCLI(AppContext context) {
         this(context.facade(), context.llm());
@@ -59,8 +65,7 @@ public class PlannerCLI {
     public void run(BufferedReader in, PrintStream out) {
         this.out = out;
         out.println("MealPlanner CLI. Type 'help' for commands, 'quit' to exit.");
-        out.println(facade.aiUnavailableReason() == null
-                ? "AI: " + facade.aiDescription() : "AI: unavailable - " + facade.aiUnavailableReason());
+        out.println(aiLine());
         while (true) {
             out.print("mealplanner> ");
             out.flush();
@@ -83,13 +88,85 @@ public class PlannerCLI {
         out.println("Bye.");
     }
 
+    /**
+     * Runs commands read from a file or from piped standard input, one command per line, written
+     * exactly as they would be typed in the interactive session. Blank lines and lines starting with
+     * '#' are skipped, each command is echoed after the prompt so the output reads as a transcript,
+     * and 'quit' ends the script early. A preview that is not accepted by a later 'accept' line is
+     * discarded at the end, so a script never saves anything the user did not ask it to save.
+     *
+     * @return 0 when every command succeeded, 1 when at least one command reported an error
+     */
+    public int runScript(BufferedReader in, PrintStream out, String source) {
+        this.out = out;
+        failures = 0;
+        int commands = 0;
+        out.println("MealPlanner CLI - running commands from " + source);
+        out.println(aiLine());
+        try {
+            String line;
+            while ((line = in.readLine()) != null) {
+                String command = line.strip();
+                if (command.isEmpty() || command.startsWith("#")) {
+                    continue;
+                }
+                out.println("mealplanner> " + command);
+                commands++;
+                if (!execute(command)) {
+                    break;
+                }
+            }
+        } catch (IOException e) {
+            fail("Error: could not read " + source + ": " + e.getMessage());
+        }
+        if (pending != null) {
+            out.println("Unsaved preview discarded.");
+            pending = null;
+        }
+        out.println("Script finished: " + commands + " command(s), " + failures + " with errors.");
+        return failures == 0 ? 0 : 1;
+    }
+
+    /**
+     * Runs the script in {@code path}, or reads the commands from {@code stdin} when the path is "-".
+     *
+     * @return the result of {@link #runScript}, or 2 when the file cannot be opened
+     */
+    public int runScriptFile(String path, InputStream stdin, PrintStream out) {
+        if ("-".equals(path)) {
+            return runScript(new BufferedReader(new InputStreamReader(stdin, StandardCharsets.UTF_8)), out,
+                    "standard input");
+        }
+        Path file = Path.of(path);
+        try (BufferedReader in = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            return runScript(in, out, file.toString());
+        } catch (NoSuchFileException e) {
+            out.println("Error: script file not found: " + file.toAbsolutePath());
+            return 2;
+        } catch (IOException e) {
+            out.println("Error: cannot read script file " + file + ": " + e.getMessage());
+            return 2;
+        }
+    }
+
+    private String aiLine() {
+        return facade.aiUnavailableReason() == null
+                ? "AI: " + facade.aiDescription() : "AI: unavailable - " + facade.aiUnavailableReason();
+    }
+
+    /** Prints a problem with the current command and counts it for the script exit code. */
+    private void fail(String text) {
+        failures++;
+        out.println(text);
+    }
+
     /** Runs one command line. Returns false when the session should end. */
     public boolean execute(String line) {
         List<String> tokens;
         try {
             tokens = tokenize(line);
         } catch (IllegalArgumentException e) {
-            out.println("Error: " + e.getMessage());
+            fail("Error: " + e.getMessage());
             return true;
         }
         if (tokens.isEmpty()) {
@@ -114,10 +191,10 @@ public class PlannerCLI {
                 case "accept" -> accept();
                 case "reject" -> reject();
                 case "status", "usage" -> status();
-                default -> out.println("Unknown command '" + command + "'. Type 'help'.");
+                default -> fail("Unknown command '" + command + "'. Type 'help'.");
             }
         } catch (IllegalArgumentException e) {
-            out.println("Error: " + e.getMessage());
+            fail("Error: " + e.getMessage());
         }
         return true;
     }
@@ -141,7 +218,7 @@ public class PlannerCLI {
                     out.println(TextFormat.profile(r.data()));
                 }
             }
-            default -> out.println("Use: profile show | profile set [--diet D] [--servings N] [--max-minutes M] [--exclude id,id|none]");
+            default -> fail("Use: profile show | profile set [--diet D] [--servings N] [--max-minutes M] [--exclude id,id|none]");
         }
     }
 
@@ -155,7 +232,7 @@ public class PlannerCLI {
                 show(r);
             }
             case "remove" -> show(facade.updatePantry(PantryInput.remove(o.required("ingredient"))));
-            default -> out.println("Use: pantry show | pantry set --ingredient ID --quantity Q | pantry remove --ingredient ID");
+            default -> fail("Use: pantry show | pantry set --ingredient ID --quantity Q | pantry remove --ingredient ID");
         }
     }
 
@@ -212,7 +289,7 @@ public class PlannerCLI {
                         lines, o.all("step"))));
             }
             case "scale" -> preview(facade.scale(o.required("id"), o.integer("servings")));
-            default -> out.println("Use: recipe list | show --id R01 | search [...] | import --file F | create [...] | scale --id R01 --servings N");
+            default -> fail("Use: recipe list | show --id R01 | search [...] | import --file F | create [...] | scale --id R01 --servings N");
         }
     }
 
@@ -227,7 +304,7 @@ public class PlannerCLI {
                     out.println(r.message());
                     out.println(TextFormat.recommendations(r.data(), facade.catalogue()));
                 } else {
-                    out.println(TextFormat.errors(r));
+                    fail(TextFormat.errors(r));
                 }
             }
             case "plan" -> {
@@ -261,7 +338,7 @@ public class PlannerCLI {
                 working();
                 preview(facade.substitute(o.required("recipe"), o.required("ingredient"), o.required("request")));
             }
-            default -> out.println("Use: agent recommend | plan | revise | substitute  (see 'help')");
+            default -> fail("Use: agent recommend | plan | revise | substitute  (see 'help')");
         }
     }
 
@@ -281,20 +358,20 @@ public class PlannerCLI {
                 MealPlan plan = state.findPlan(ref).orElseThrow(() -> new IllegalArgumentException("No such plan."));
                 out.println(TextFormat.plan(state, plan));
             }
-            default -> out.println("Use: plan list | plan show --plan P01");
+            default -> fail("Use: plan list | plan show --plan P01");
         }
     }
 
     private void shopping(String sub, Options o) {
         if (!sub.equals("generate")) {
-            out.println("Use: shopping generate --plan P01");
+            fail("Use: shopping generate --plan P01");
             return;
         }
         Result<ShoppingList> r = facade.shopping(o.required("plan"));
         if (r.isSuccess()) {
             out.println(TextFormat.shopping(facade.snapshot(), r.data()));
         } else {
-            out.println(TextFormat.errors(r));
+            fail(TextFormat.errors(r));
         }
     }
 
@@ -302,7 +379,7 @@ public class PlannerCLI {
 
     private void preview(Result<Proposal> r) {
         if (!r.isSuccess()) {
-            out.println(TextFormat.errors(r));
+            fail(TextFormat.errors(r));
             return;
         }
         if (pending != null) {
@@ -316,17 +393,21 @@ public class PlannerCLI {
 
     private void accept() {
         if (pending == null) {
-            out.println("There is no preview waiting.");
+            fail("There is no preview waiting.");
             return;
         }
         Result<String> r = facade.accept(pending);
         pending = null;
-        out.println(r.isSuccess() ? r.data() : TextFormat.errors(r));
+        if (r.isSuccess()) {
+            out.println(r.data());
+        } else {
+            fail(TextFormat.errors(r));
+        }
     }
 
     private void reject() {
         if (pending == null) {
-            out.println("There is no preview waiting.");
+            fail("There is no preview waiting.");
             return;
         }
         out.println(facade.reject(pending).message());
@@ -360,7 +441,7 @@ public class PlannerCLI {
             }
             return true;
         }
-        out.println(TextFormat.errors(r));
+        fail(TextFormat.errors(r));
         return false;
     }
 
@@ -491,5 +572,7 @@ public class PlannerCLI {
             Plans and shopping (F10)
               plan list | plan show --plan P01
               shopping generate --plan P01
-            Previews:  accept | reject        Other:  status | help | quit""";
+            Previews:  accept | reject        Other:  status | help | quit
+            Scripts:   java -jar build/libs/mealplanner.jar cli --script samples/cli-basic.txt
+                       runs one command per line from a file ('#' = comment, '-' = standard input)""";
 }
