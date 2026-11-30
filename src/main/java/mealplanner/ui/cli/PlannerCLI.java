@@ -1,6 +1,7 @@
 package mealplanner.ui.cli;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -20,6 +21,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
 import mealplanner.app.AppContext;
 import mealplanner.domain.AppState;
 import mealplanner.domain.Ingredient;
@@ -33,6 +37,7 @@ import mealplanner.facade.Proposal;
 import mealplanner.facade.Result;
 import mealplanner.llm.LoggingLLMClient;
 import mealplanner.service.PantryInput;
+import mealplanner.ui.JsonOutput;
 import mealplanner.service.ProfileInput;
 import mealplanner.service.RecipeDocument;
 import mealplanner.service.RecommendationList;
@@ -52,6 +57,11 @@ public class PlannerCLI {
     private PrintStream out;
     private Proposal pending;
     private int failures;
+    private boolean json;
+    private String sessionNote;
+    /** JSON mode: structured parts of the command being run, and its errors (null outside a command). */
+    private ObjectNode record;
+    private List<String> commandErrors;
 
     public PlannerCLI(AppContext context) {
         this(context.facade(), context.llm());
@@ -62,12 +72,37 @@ public class PlannerCLI {
         this.llm = llm;
     }
 
+    /**
+     * JSON mode: every command prints exactly one JSON object on one line (command, ok, errors,
+     * the agent's structured report when AI ran, structured results, saved-data counts and the
+     * normal text output). Session start and end are JSON lines too. Used by scripts and tests.
+     */
+    public PlannerCLI json(boolean enabled) {
+        this.json = enabled;
+        return this;
+    }
+
+    /** A line shown at session start, e.g. that simulated tool faults are active (test mode). */
+    public PlannerCLI sessionNote(String note) {
+        this.sessionNote = note;
+        return this;
+    }
+
     public void run(BufferedReader in, PrintStream out) {
         this.out = out;
-        out.println("MealPlanner CLI. Type 'help' for commands, 'quit' to exit.");
-        out.println(aiLine());
+        if (json) {
+            out.println(JsonOutput.line(sessionStart("interactive")));
+        } else {
+            out.println("MealPlanner CLI. Type 'help' for commands, 'quit' to exit.");
+            out.println(aiLine());
+            if (sessionNote != null) {
+                out.println(sessionNote);
+            }
+        }
         while (true) {
-            out.print("mealplanner> ");
+            if (!json) {
+                out.print("mealplanner> ");
+            }
             out.flush();
             String line;
             try {
@@ -81,6 +116,12 @@ public class PlannerCLI {
             if (!execute(line)) {
                 break;
             }
+        }
+        if (json) {
+            ObjectNode end = JsonOutput.MAPPER.createObjectNode().put("event", "end")
+                    .put("failed", failures).put("discardedPreview", pending != null);
+            out.println(JsonOutput.line(end));
+            return;
         }
         if (pending != null) {
             out.println("Unsaved preview discarded.");
@@ -101,8 +142,15 @@ public class PlannerCLI {
         this.out = out;
         failures = 0;
         int commands = 0;
-        out.println("MealPlanner CLI - running commands from " + source);
-        out.println(aiLine());
+        if (json) {
+            out.println(JsonOutput.line(sessionStart(source)));
+        } else {
+            out.println("MealPlanner CLI - running commands from " + source);
+            out.println(aiLine());
+            if (sessionNote != null) {
+                out.println(sessionNote);
+            }
+        }
         try {
             String line;
             while ((line = in.readLine()) != null) {
@@ -110,7 +158,9 @@ public class PlannerCLI {
                 if (command.isEmpty() || command.startsWith("#")) {
                     continue;
                 }
-                out.println("mealplanner> " + command);
+                if (!json) {
+                    out.println("mealplanner> " + command);
+                }
                 commands++;
                 if (!execute(command)) {
                     break;
@@ -119,11 +169,18 @@ public class PlannerCLI {
         } catch (IOException e) {
             fail("Error: could not read " + source + ": " + e.getMessage());
         }
-        if (pending != null) {
-            out.println("Unsaved preview discarded.");
-            pending = null;
+        boolean discarded = pending != null;
+        pending = null;
+        if (json) {
+            ObjectNode end = JsonOutput.MAPPER.createObjectNode().put("event", "end").put("commands", commands)
+                    .put("failed", failures).put("discardedPreview", discarded);
+            out.println(JsonOutput.line(end));
+        } else {
+            if (discarded) {
+                out.println("Unsaved preview discarded.");
+            }
+            out.println("Script finished: " + commands + " command(s), " + failures + " with errors.");
         }
-        out.println("Script finished: " + commands + " command(s), " + failures + " with errors.");
         return failures == 0 ? 0 : 1;
     }
 
@@ -154,14 +211,78 @@ public class PlannerCLI {
                 ? "AI: " + facade.aiDescription() : "AI: unavailable - " + facade.aiUnavailableReason();
     }
 
+    private ObjectNode sessionStart(String source) {
+        ObjectNode start = JsonOutput.MAPPER.createObjectNode().put("event", "start").put("source", source);
+        ObjectNode ai = start.putObject("ai");
+        ai.put("available", facade.aiUnavailableReason() == null);
+        ai.put("model", facade.aiUnavailableReason() == null ? facade.aiDescription() : null);
+        ai.put("reason", facade.aiUnavailableReason());
+        start.put("note", sessionNote);
+        return start;
+    }
+
     /** Prints a problem with the current command and counts it for the script exit code. */
     private void fail(String text) {
         failures++;
         out.println(text);
+        if (commandErrors != null) {
+            for (String line : text.split("\\R")) {
+                commandErrors.add(line.startsWith("Error: ") ? line.substring(7) : line);
+            }
+        }
+    }
+
+    /** Prints a failed facade result (errors plus any agent steps) and records its exact errors. */
+    private void failResult(Result<?> r) {
+        failures++;
+        out.println(TextFormat.errors(r));
+        if (commandErrors != null) {
+            commandErrors.addAll(r.errors());
+        }
+        recordAgent(r);
+    }
+
+    private void recordAgent(Result<?> r) {
+        if (record != null && r.agent() != null) {
+            record.set("agent", JsonOutput.agent(r.agent(), r.outcome(), facade.snapshot()));
+        }
     }
 
     /** Runs one command line. Returns false when the session should end. */
     public boolean execute(String line) {
+        if (!json) {
+            return executeCommand(line);
+        }
+        if (line.isBlank()) {
+            return true;
+        }
+        PrintStream terminal = out;
+        ByteArrayOutputStream text = new ByteArrayOutputStream();
+        out = new PrintStream(text, true, java.nio.charset.StandardCharsets.UTF_8);
+        record = JsonOutput.MAPPER.createObjectNode();
+        commandErrors = new ArrayList<>();
+        int before = failures;
+        boolean keepGoing;
+        try {
+            keepGoing = executeCommand(line);
+        } finally {
+            out = terminal;
+        }
+        ObjectNode node = JsonOutput.MAPPER.createObjectNode();
+        node.put("command", line.strip());
+        node.put("ok", failures == before);
+        ArrayNode errors = node.putArray("errors");
+        commandErrors.forEach(errors::add);
+        node.setAll(record);
+        node.set("state", JsonOutput.state(facade.snapshot(), pending != null));
+        node.put("text", text.toString(java.nio.charset.StandardCharsets.UTF_8).stripTrailing());
+        record = null;
+        commandErrors = null;
+        out.println(JsonOutput.line(node));
+        return keepGoing;
+    }
+
+    private boolean executeCommand(String line) {
         List<String> tokens;
         try {
             tokens = tokenize(line);
@@ -204,7 +325,10 @@ public class PlannerCLI {
     private void profile(String sub, Options o) {
         PreferenceProfile current = facade.snapshot().getProfile();
         switch (sub) {
-            case "show", "" -> out.println(TextFormat.profile(current));
+            case "show", "" -> {
+                out.println(TextFormat.profile(current));
+                recordProfile(current);
+            }
             case "set" -> {
                 List<String> excluded = o.has("exclude") ? o.list("exclude") : new ArrayList<>(current.excludedIds());
                 if (excluded.size() == 1 && excluded.get(0).equalsIgnoreCase("none")) {
@@ -216,9 +340,21 @@ public class PlannerCLI {
                         o.get("max-minutes", String.valueOf(current.maxMinutes()))));
                 if (show(r)) {
                     out.println(TextFormat.profile(r.data()));
+                    recordProfile(r.data());
                 }
             }
             default -> fail("Use: profile show | profile set [--diet D] [--servings N] [--max-minutes M] [--exclude id,id|none]");
+        }
+    }
+
+    private void recordProfile(PreferenceProfile profile) {
+        if (record != null) {
+            ObjectNode node = record.putObject("profile");
+            node.put("diet", profile.diet().label());
+            ArrayNode excluded = node.putArray("excludedIngredientIds");
+            profile.excludedIds().stream().sorted().forEach(excluded::add);
+            node.put("householdServings", profile.householdServings());
+            node.put("maxMinutes", profile.maxMinutes());
         }
     }
 
@@ -226,7 +362,13 @@ public class PlannerCLI {
 
     private void pantry(String sub, Options o) {
         switch (sub) {
-            case "show", "" -> out.println(TextFormat.pantry(facade.snapshot().getPantry(), facade.catalogue()));
+            case "show", "" -> {
+                out.println(TextFormat.pantry(facade.snapshot().getPantry(), facade.catalogue()));
+                if (record != null) {
+                    ObjectNode pantry = record.putObject("pantry");
+                    facade.snapshot().getPantry().forEach((id, qty) -> pantry.put(id, qty.toPlainString()));
+                }
+            }
             case "set" -> {
                 Result<Map<String, BigDecimal>> r = facade.updatePantry(PantryInput.set(o.required("ingredient"), o.required("quantity")));
                 show(r);
@@ -260,12 +402,19 @@ public class PlannerCLI {
             case "show" -> {
                 Recipe r = state.findRecipe(o.required("id")).orElseThrow(() -> new IllegalArgumentException("No such recipe."));
                 out.println(TextFormat.recipe(state, r, facade.catalogue(), facade.isEligible(r)));
+                if (record != null) {
+                    record.set("recipe", JsonOutput.recipe(r, state).put("eligible", facade.isEligible(r)));
+                }
             }
             case "search" -> {
                 Integer max = o.has("max-minutes") ? o.integer("max-minutes") : null;
                 Result<List<Recipe>> r = facade.search(new SearchFilter(o.get("text", ""), o.list("ingredient"), max, o.flag("pantry-only")));
                 if (show(r)) {
                     r.data().forEach(recipe -> out.println(TextFormat.recipeLine(state, recipe, true)));
+                    if (record != null) {
+                        ArrayNode found = record.putArray("recipes");
+                        r.data().forEach(recipe -> found.add(JsonOutput.recipe(recipe, state)));
+                    }
                 }
             }
             case "import" -> preview(facade.previewRecipeFile(Path.of(o.required("file"))));
@@ -303,8 +452,12 @@ public class PlannerCLI {
                 if (r.isSuccess()) {
                     out.println(r.message());
                     out.println(TextFormat.recommendations(r.data(), facade.catalogue()));
+                    recordAgent(r);
+                    if (record != null) {
+                        record.set("recommendations", JsonOutput.recommendations(r.data(), facade.snapshot()));
+                    }
                 } else {
-                    fail(TextFormat.errors(r));
+                    failResult(r);
                 }
             }
             case "plan" -> {
@@ -357,6 +510,9 @@ public class PlannerCLI {
                 String ref = o.has("plan") ? o.get("plan", "") : o.required("id");
                 MealPlan plan = state.findPlan(ref).orElseThrow(() -> new IllegalArgumentException("No such plan."));
                 out.println(TextFormat.plan(state, plan));
+                if (record != null) {
+                    record.set("plan", JsonOutput.plan(plan, state));
+                }
             }
             default -> fail("Use: plan list | plan show --plan P01");
         }
@@ -370,8 +526,11 @@ public class PlannerCLI {
         Result<ShoppingList> r = facade.shopping(o.required("plan"));
         if (r.isSuccess()) {
             out.println(TextFormat.shopping(facade.snapshot(), r.data()));
+            if (record != null) {
+                record.set("shopping", JsonOutput.shopping(r.data()));
+            }
         } else {
-            fail(TextFormat.errors(r));
+            failResult(r);
         }
     }
 
@@ -379,8 +538,12 @@ public class PlannerCLI {
 
     private void preview(Result<Proposal> r) {
         if (!r.isSuccess()) {
-            fail(TextFormat.errors(r));
+            failResult(r);
             return;
+        }
+        recordAgent(r);
+        if (record != null) {
+            record.set("proposal", JsonOutput.proposal(r.data(), facade.snapshot()));
         }
         if (pending != null) {
             facade.reject(pending);
@@ -400,8 +563,11 @@ public class PlannerCLI {
         pending = null;
         if (r.isSuccess()) {
             out.println(r.data());
+            if (record != null) {
+                record.put("saved", r.data());
+            }
         } else {
-            fail(TextFormat.errors(r));
+            failResult(r);
         }
     }
 
@@ -441,7 +607,7 @@ public class PlannerCLI {
             }
             return true;
         }
-        fail(TextFormat.errors(r));
+        failResult(r);
         return false;
     }
 

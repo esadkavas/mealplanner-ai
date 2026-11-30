@@ -15,6 +15,8 @@ import java.nio.file.Files;
 import java.time.Duration;
 import java.util.List;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -225,5 +227,83 @@ public class PlannerCLITest {
         assertEquals(text, 0, code);
         assertTrue(text.contains("Saved recipe R22 'Lentil Spinach Soup'."));
         assertEquals("21 seed recipes + imported soup + scaled variant", 23, facade.snapshot().getRecipes().size());
+    }
+
+    // ---- JSON output (--json) -------------------------------------------------------------------------
+
+    private List<JsonNode> jsonScript(PlannerFacade facade, int[] code, String... lines) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        PrintStream out = new PrintStream(bytes, true, StandardCharsets.UTF_8);
+        code[0] = new PlannerCLI(facade, null).json(true).runScript(
+                new BufferedReader(new StringReader(String.join("\n", lines))), out, "test");
+        ObjectMapper mapper = new ObjectMapper();
+        List<JsonNode> records = new java.util.ArrayList<>();
+        for (String line : bytes.toString(StandardCharsets.UTF_8).split("\n")) {
+            records.add(mapper.readTree(line));   // every output line must be one JSON object
+        }
+        return records;
+    }
+
+    @Test
+    public void jsonModePrintsOneObjectPerCommandWithTheAgentsSteps() throws Exception {
+        PlannerFacade facade = facade();
+        String entries = "[{\"day\":1,\"slot\":\"DINNER\",\"recipeId\":\"R01\"}]";
+        model.tool("searchRecipes", "{\"text\":\"lentil\"}").tool("checkPlan", "{\"entries\":" + entries + "}").ready()
+             .finalJson("{\"status\":\"OK\",\"message\":\"\",\"explanation\":\"Soup.\",\"entries\":" + entries + "}");
+        int[] code = new int[1];
+        List<JsonNode> out = jsonScript(facade, code,
+                "agent plan --start 2026-11-23 --days 1 --slots dinner --servings 2",
+                "accept",
+                "shopping generate --plan P01");
+
+        assertEquals(0, code[0]);
+        assertEquals(5, out.size());
+        assertEquals("start", out.get(0).path("event").asText());
+        JsonNode plan = out.get(1);
+        assertTrue(plan.path("ok").asBoolean());
+        assertEquals("COMPLETED", plan.at("/agent/outcome").asText());
+        assertEquals("PLAN", plan.at("/agent/task").asText());
+        assertEquals("searchRecipes", plan.at("/agent/toolsCalled/0").asText());
+        assertEquals("lentil", plan.at("/agent/steps/0/arguments/text").asText());
+        assertEquals("R01", plan.at("/agent/steps/0/recipeIds/0").asText());
+        assertEquals("valid", plan.at("/agent/steps/1/summary").asText());
+        assertEquals("OK", plan.at("/agent/draftStatus").asText());
+        assertEquals("R01", plan.at("/proposal/plan/meals/0/recipeId").asText());
+        assertEquals("DINNER", plan.at("/proposal/plan/meals/0/slot").asText());
+        assertTrue("preview is pending, nothing saved yet", plan.at("/state/previewPending").asBoolean());
+        assertEquals(0, plan.at("/state/plans").asInt());
+        assertTrue(plan.path("text").asText().contains("AI agent steps:"));
+        assertTrue(out.get(2).path("saved").asText().startsWith("Saved plan P01"));
+        assertEquals(1, out.get(2).at("/state/plans").asInt());
+        assertTrue(out.get(3).path("shopping").size() > 0);
+        assertEquals("end", out.get(4).path("event").asText());
+        assertEquals(3, out.get(4).path("commands").asInt());
+        assertEquals(0, out.get(4).path("failed").asInt());
+    }
+
+    @Test
+    public void jsonModeRecordsExactErrorsAndHowTheAgentEnded() throws Exception {
+        model.tool("searchRecipes", "{}").ready().finalJson("{\"status\":\"NEEDS_CLARIFICATION\",\"message\":\"Which meal?\","
+                + "\"appliedConstraints\":{\"maxMinutes\":0,\"mustIncludeIngredientIds\":[],\"avoidIngredientIds\":[]},"
+                + "\"recommendations\":[]}");
+        int[] code = new int[1];
+        List<JsonNode> out = jsonScript(facade(), code,
+                "agent recommend --request \"something\"",
+                "bake cake",
+                "recipe scale --id R01 --servings 8");
+
+        assertEquals(1, code[0]);
+        JsonNode declined = out.get(1);
+        assertFalse(declined.path("ok").asBoolean());
+        assertTrue(declined.at("/errors/0").asText().contains("Which meal?"));
+        assertEquals("DECLINED", declined.at("/agent/outcome").asText());
+        assertEquals("NEEDS_CLARIFICATION", declined.at("/agent/draftStatus").asText());
+        assertEquals("Unknown command 'bake'. Type 'help'.", out.get(2).at("/errors/0").asText());
+        JsonNode scaled = out.get(3);
+        assertTrue(scaled.path("ok").asBoolean());
+        assertTrue("no AI was involved", scaled.path("agent").isMissingNode());
+        assertEquals("SCALE_RECIPE", scaled.at("/proposal/kind").asText());
+        assertTrue(out.get(4).path("discardedPreview").asBoolean());
+        assertEquals(2, out.get(4).path("failed").asInt());
     }
 }

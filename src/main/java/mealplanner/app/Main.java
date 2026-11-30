@@ -23,6 +23,7 @@ import mealplanner.ui.gui.PlannerGUI;
  *   java -jar mealplanner.jar gui        Swing GUI
  *   java -jar mealplanner.jar cli        interactive command-line session
  *   java -jar mealplanner.jar cli --script FILE   run the commands in FILE ("-" = standard input)
+ *   add "--json" to print one JSON object per command (for scripts and tests)
  *   java -jar mealplanner.jar llm-check  live test of the Gemini connection
  *   add "--data DIR" to use another data directory
  * </pre>
@@ -36,11 +37,14 @@ public final class Main {
         String mode = null;
         Path dataDir = null;
         String script = null;
+        boolean json = false;
         for (int i = 0; i < args.length; i++) {
             if ("--data".equals(args[i]) && i + 1 < args.length) {
                 dataDir = Path.of(args[++i]).toAbsolutePath();
             } else if ("--script".equals(args[i]) && i + 1 < args.length) {
                 script = args[++i];
+            } else if ("--json".equals(args[i])) {
+                json = true;
             } else if (args[i].equals("-h") || args[i].equals("--help") || args[i].equals("help")) {
                 mode = "help";
             } else {
@@ -50,8 +54,8 @@ public final class Main {
         if (mode == null) {
             mode = script != null ? "cli" : "gui";
         }
-        if (script != null && !mode.equals("cli")) {
-            System.err.println("--script only works with the cli mode.\n" + usage());
+        if ((script != null || json) && !mode.equals("cli")) {
+            System.err.println("--script and --json only work with the cli mode.\n" + usage());
             System.exit(2);
         }
         AppConfig config = AppConfig.load(Path.of("").toAbsolutePath(), System.getenv());
@@ -59,7 +63,7 @@ public final class Main {
             config = config.withDataDir(dataDir);
         }
         switch (mode) {
-            case "cli" -> System.exit(runCli(config, script));
+            case "cli" -> System.exit(runCli(config, script, json));
             case "gui" -> runGui(config);
             case "llm-check" -> System.exit(runCheck(config));
             case "help" -> System.out.println(usage());
@@ -79,12 +83,14 @@ public final class Main {
                              run the commands in FILE, one per line ('#' starts a comment);
                              use "-" for standard input. Exit code 0 = all commands succeeded,
                              1 = at least one command failed, 2 = the file could not be read
+                  --json     (cli only) print one JSON object per command: result, errors, the AI
+                             agent's steps and saved-data counts; used by scripts and tests
                   llm-check  test the Gemini connection with your local .env key""";
     }
 
-    private static int runCli(AppConfig config, String script) {
+    private static int runCli(AppConfig config, String script, boolean json) {
         try (AppContext context = AppContext.start(config)) {
-            PlannerCLI cli = new PlannerCLI(context);
+            PlannerCLI cli = new PlannerCLI(context).json(json);
             if (script != null) {
                 return cli.runScriptFile(script, System.in, System.out);
             }

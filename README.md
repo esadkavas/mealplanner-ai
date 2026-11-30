@@ -130,6 +130,20 @@ java -jar build/libs/mealplanner.jar cli --data data/agent-demo --script samples
 
 With Gradle: `./gradlew run --args="cli --data data/agent-demo --script samples/cli-agent.txt"`.
 
+Add `--json` for machine-readable output: each command prints exactly one JSON object on one line, holding:
+
+- `command`, `ok` and its exact `errors`;
+- `agent`, when the AI ran. This includes `outcome`: COMPLETED, DECLINED (the agent answered NO_MATCH, NEEDS_CLARIFICATION or UNSUPPORTED), REJECTED (Java validation refused the answer) or FAILED. It also includes every tool `step` with its arguments and the recipe IDs it returned, the model's raw `draft`, and the token counts;
+- the structured result (`recommendations`, `proposal`, `plan`, `shopping`, `profile`, `pantry`);
+- `state` counts that show whether anything was saved;
+- the normal `text` output.
+
+The behavioural tests (Stage 3) use this mode:
+
+```bash
+java -jar build/libs/mealplanner.jar cli --data data/json-demo --json --script samples/cli-basic.txt
+```
+
 ## Features
 
 | ID | Feature | Type | GUI | CLI |
