@@ -46,13 +46,13 @@ public class AgentCoordinator {
     public AgentRun run(TaskType task, String taskPrompt, ToolScope scope, JsonNode outputSchema) throws AgentException {
         Instant deadline = Instant.now().plus(totalTimeout);
         AgentContext context = new AgentContext(task, AgentPrompts.SYSTEM, taskPrompt, tools.specsFor(task), deadline);
-        List<String> trace = new ArrayList<>();
+        List<TraceStep> steps = new ArrayList<>();
         TokenUsage usage = TokenUsage.NONE;
         int calls = 0;
         boolean ready = false;
         try {
             for (int step = 1; step <= MAX_NEXT_STEPS && !ready; step++) {
-                checkTime(deadline, trace);
+                checkTime(deadline, task, steps, usage, calls);
                 AgentStep next = model.nextStep(context);
                 calls++;
                 usage = usage.plus(next.usage());
@@ -64,64 +64,59 @@ public class AgentCoordinator {
                             results.add(ToolResult.error(call.name(), call.callId(),
                                     "Only one tool call per step is supported. Call a single tool and wait for its result."));
                         }
-                        trace.add("Step " + step + ": model requested " + toolStep.calls().size()
-                                + " tools at once -> rejected (one tool per step)");
+                        steps.add(TraceStep.batchRejected(step, toolStep.calls()));
                     } else {
                         ToolCall call = toolStep.calls().get(0);
                         ToolResult result = tools.execute(call, scope);
                         results.add(result);
-                        trace.add("Step " + step + ": " + call.name() + describeArgs(call.arguments()) + " -> "
-                                + (result.success() ? result.summary() : "error: " + String.join(" ", result.errors())));
+                        steps.add(TraceStep.tool(step, call, result));
                     }
                     context.add(new AgentContext.ToolResults(results));
                 } else if (next instanceof AgentStep.FinalReady) {
                     if (scope.hasRequiredRetrieval()) {
                         ready = true;
-                        trace.add("Step " + step + ": model is ready to answer");
+                        steps.add(TraceStep.ready(step));
                     } else {
                         String needed = task == TaskType.SUBSTITUTE ? "listIngredients" : "searchRecipes";
                         context.add(new AgentContext.Note("You must call " + needed
                                 + " to retrieve candidates from the application before finishing."));
-                        trace.add("Step " + step + ": model tried to finish without retrieving data -> told to call " + needed);
+                        steps.add(TraceStep.readyRefused(step, needed));
                     }
                 } else if (next instanceof AgentStep.Invalid invalid) {
                     context.add(new AgentContext.Note(invalid.problem()
                             + " Call exactly one of the listed tools with valid arguments, or reply READY when finished."));
-                    trace.add("Step " + step + ": unusable model output -> asked to retry");
+                    steps.add(TraceStep.invalidOutput(step, invalid.problem()));
                 }
             }
             if (!scope.hasRequiredRetrieval()) {
-                throw new AgentException("The AI used all " + MAX_NEXT_STEPS
-                        + " tool steps without retrieving any candidates, so no answer was produced. Try rephrasing the request.", trace);
+                String message = "The AI used all " + MAX_NEXT_STEPS
+                        + " tool steps without retrieving any candidates, so no answer was produced. Try rephrasing the request.";
+                steps.add(TraceStep.stopped("NO_RETRIEVAL", message));
+                throw new AgentException(message, task, steps, usage, calls);
             }
             if (!ready) {
-                trace.add("Tool-step budget (" + MAX_NEXT_STEPS + ") reached -> asking for the final answer");
+                steps.add(TraceStep.budgetReached(MAX_NEXT_STEPS));
             }
-            checkTime(deadline, trace);
+            checkTime(deadline, task, steps, usage, calls);
             AgentDraft draft = model.finish(context, outputSchema);
             calls++;
             usage = usage.plus(draft.usage());
-            trace.add("Final: structured answer received (" + calls + " model calls, "
-                    + usage.inputTokens() + " input + " + usage.outputTokens() + " output tokens)");
-            return new AgentRun(draft.json(), scope.retrievedRecipeIds(), scope.retrievedIngredientIds(), trace, usage, calls);
+            steps.add(TraceStep.finalAnswer(calls, usage));
+            return new AgentRun(task, draft.json(), scope.retrievedRecipeIds(), scope.retrievedIngredientIds(), steps,
+                    usage, calls);
         } catch (LLMException e) {
-            trace.add("Stopped: " + e.kind());
-            throw new AgentException(e.getMessage(), trace, e);
+            steps.add(TraceStep.stopped(e.kind().name(), e.getMessage()));
+            throw new AgentException(e.getMessage(), task, steps, usage, calls, e);
         }
     }
 
-    private void checkTime(Instant deadline, List<String> trace) throws AgentException {
+    private void checkTime(Instant deadline, TaskType task, List<TraceStep> steps, TokenUsage usage, int calls)
+            throws AgentException {
         if (Instant.now().isAfter(deadline)) {
-            throw new AgentException("The AI request took longer than " + totalTimeout.toSeconds()
-                    + " seconds and was stopped. Nothing was saved.", trace);
+            String message = "The AI request took longer than " + totalTimeout.toSeconds()
+                    + " seconds and was stopped. Nothing was saved.";
+            steps.add(TraceStep.stopped("TIMEOUT", message));
+            throw new AgentException(message, task, steps, usage, calls);
         }
-    }
-
-    private static String describeArgs(JsonNode args) {
-        if (args == null || args.isNull() || args.isMissingNode() || args.size() == 0) {
-            return "";
-        }
-        String text = args.toString();
-        return " " + (text.length() > 160 ? text.substring(0, 160) + "...}" : text);
     }
 }

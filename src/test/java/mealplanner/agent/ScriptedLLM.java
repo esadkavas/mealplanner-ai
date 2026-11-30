@@ -21,6 +21,9 @@ public final class ScriptedLLM implements LLMClient {
     public int nextStepCalls;
     public int finishCalls;
     public long delayMillis;
+    private int failOnCall = -1;
+    private LLMException.Kind failKind;
+    private String failMessage;
 
     public ScriptedLLM tool(String name, String argsJson) {
         try {
@@ -42,6 +45,20 @@ public final class ScriptedLLM implements LLMClient {
         return this;
     }
 
+    /** A malformed provider response (e.g. Gemini's MALFORMED_FUNCTION_CALL) for one step. */
+    public ScriptedLLM invalid(String problem) {
+        steps.add(new AgentStep.Invalid(problem, "{}", new TokenUsage(5, 0)));
+        return this;
+    }
+
+    /** After the steps scripted so far, the next nextStep() call throws this provider error. */
+    public ScriptedLLM providerError(LLMException.Kind kind, String message) {
+        failOnCall = steps.size() + 1;
+        failKind = kind;
+        failMessage = message;
+        return this;
+    }
+
     public ScriptedLLM finalJson(String json) {
         finals.add(json);
         return this;
@@ -52,6 +69,9 @@ public final class ScriptedLLM implements LLMClient {
         nextStepCalls++;
         seenContexts.add(context);
         sleep();
+        if (nextStepCalls == failOnCall) {
+            throw new LLMException(failKind, failMessage);
+        }
         AgentStep step = steps.pollFirst();
         if (step == null) {
             return new AgentStep.FinalReady("READY", "{}", TokenUsage.NONE);

@@ -226,17 +226,19 @@ public class PlannerFacade {
             run = agent.run(TaskType.RECOMMEND, AgentPrompts.recommend(text), ToolScope.recommend(snapshot), schema);
             Drafts.Status status = Drafts.status(run, schema);
             if (status != Drafts.Status.OK) {
-                return Result.failure(List.of(statusMessage(status, Drafts.message(run))), run.trace());
+                return declined(status, run);
             }
             RecommendationList list = recipes.recommendations(Drafts.recommendation(run), snapshot);
             if (list.items().isEmpty()) {
-                return Result.failure(List.of(statusMessage(Drafts.Status.NO_MATCH, list.message())), run.trace());
+                return Result.<RecommendationList>failure(List.of(statusMessage(Drafts.Status.NO_MATCH, list.message())))
+                        .withAgent(AiOutcome.REJECTED, run.report());
             }
-            return Result.success(list.withTrace(run.trace()), list.items().size() + " recommendation(s). Nothing was saved.");
+            return Result.success(list.withTrace(run.trace()), list.items().size() + " recommendation(s). Nothing was saved.")
+                    .withAgent(AiOutcome.COMPLETED, run.report());
         } catch (AgentException e) {
-            return Result.failure(List.of(e.getMessage()), e.trace());
+            return agentFailed(e);
         } catch (DomainException e) {
-            return Result.failure(e.messages(), run == null ? List.of() : run.trace());
+            return rejected(e.messages(), run);
         }
     }
 
@@ -261,15 +263,15 @@ public class PlannerFacade {
             run = agent.run(TaskType.PLAN, AgentPrompts.plan(request, text), ToolScope.plan(snapshot, request), schema);
             Drafts.Status status = Drafts.status(run, schema);
             if (status != Drafts.Status.OK) {
-                return Result.failure(List.of(statusMessage(status, Drafts.message(run))), run.trace());
+                return declined(status, run);
             }
             PlanDraft draft = Drafts.planEntries(run, "entries");
             MealPlan plan = plans.fromDraft(draft, snapshot, request);
-            return planPreview(plan, List.of(), snapshot, draft.explanation(), run.trace());
+            return completed(planPreview(plan, List.of(), snapshot, draft.explanation(), run.trace()), run);
         } catch (AgentException e) {
-            return Result.failure(List.of(e.getMessage()), e.trace());
+            return agentFailed(e);
         } catch (DomainException e) {
-            return Result.failure(e.messages(), run == null ? List.of() : run.trace());
+            return rejected(e.messages(), run);
         }
     }
 
@@ -293,15 +295,15 @@ public class PlannerFacade {
             run = agent.run(TaskType.REVISE, AgentPrompts.revise(snapshot, source, text), ToolScope.revise(snapshot, source), schema);
             Drafts.Status status = Drafts.status(run, schema);
             if (status != Drafts.Status.OK) {
-                return Result.failure(List.of(statusMessage(status, Drafts.message(run))), run.trace());
+                return declined(status, run);
             }
             PlanDraft draft = Drafts.planEntries(run, "replacements");
             MealPlan revised = plans.revise(source, draft, snapshot);
-            return planPreview(revised, plans.diff(source, revised), snapshot, draft.explanation(), run.trace());
+            return completed(planPreview(revised, plans.diff(source, revised), snapshot, draft.explanation(), run.trace()), run);
         } catch (AgentException e) {
-            return Result.failure(List.of(e.getMessage()), e.trace());
+            return agentFailed(e);
         } catch (DomainException e) {
-            return Result.failure(e.messages(), run == null ? List.of() : run.trace());
+            return rejected(e.messages(), run);
         }
     }
 
@@ -330,7 +332,7 @@ public class PlannerFacade {
                     ToolScope.substitute(snapshot), schema);
             Drafts.Status status = Drafts.status(run, schema);
             if (status != Drafts.Status.OK) {
-                return Result.failure(List.of(statusMessage(status, Drafts.message(run))), run.trace());
+                return declined(status, run);
             }
             SubstitutionDraft draft = Drafts.substitution(run, selected);
             Recipe variant = recipes.substitute(source, draft, snapshot.getProfile());
@@ -339,12 +341,33 @@ public class PlannerFacade {
             Proposal proposal = new Proposal(ProposalKind.SUBSTITUTE_RECIPE, snapshot.getRevision(), candidate,
                     draft.explanation(), List.of("AI suggestion: check that the result suits the dish before cooking."),
                     variant, null, null, run.trace(), validator, plans);
-            return Result.success(proposal, "Preview ready. Accept to save it as a new recipe; the original is unchanged.");
+            return Result.success(proposal, "Preview ready. Accept to save it as a new recipe; the original is unchanged.")
+                    .withAgent(AiOutcome.COMPLETED, run.report());
         } catch (AgentException e) {
-            return Result.failure(List.of(e.getMessage()), e.trace());
+            return agentFailed(e);
         } catch (DomainException e) {
-            return Result.failure(e.messages(), run == null ? List.of() : run.trace());
+            return rejected(e.messages(), run);
         }
+    }
+
+    // ---- AI result helpers: every AI result records its run and how it ended ----------------------
+
+    private static <T> Result<T> declined(Drafts.Status status, AgentRun run) {
+        return Result.<T>failure(List.of(statusMessage(status, Drafts.message(run)))).withAgent(AiOutcome.DECLINED, run.report());
+    }
+
+    private static <T> Result<T> agentFailed(AgentException e) {
+        return Result.<T>failure(List.of(e.getMessage())).withAgent(AiOutcome.FAILED, e.report());
+    }
+
+    /** Java rejected the agent's answer; before any agent run (run == null) it is an ordinary failure. */
+    private static <T> Result<T> rejected(List<String> errors, AgentRun run) {
+        Result<T> failure = Result.failure(errors);
+        return run == null ? failure : failure.withAgent(AiOutcome.REJECTED, run.report());
+    }
+
+    private static <T> Result<T> completed(Result<T> result, AgentRun run) {
+        return result.withAgent(result.isSuccess() ? AiOutcome.COMPLETED : AiOutcome.REJECTED, run.report());
     }
 
     private <T> Result<T> checkAiRequest(String text, boolean required) {
