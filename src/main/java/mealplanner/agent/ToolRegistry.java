@@ -38,7 +38,7 @@ import mealplanner.service.ValidationResult;
  * requests become error results without running anything. Tools only read the request snapshot
  * or call validation; none can call accept() or save.
  */
-public class ToolRegistry {
+public class ToolRegistry implements ToolExecutor {
 
     static final int MAX_SEARCH_RESULTS = 15;
 
@@ -94,6 +94,7 @@ public class ToolRegistry {
         specs.put(spec.name(), spec);
     }
 
+    @Override
     public List<ToolSpec> specsFor(TaskType task) {
         List<ToolSpec> list = new ArrayList<>();
         for (String name : allowedNames.getOrDefault(task, List.of())) {
@@ -103,6 +104,7 @@ public class ToolRegistry {
     }
 
     /** Checks the name and arguments, then runs the tool against the request snapshot. */
+    @Override
     public ToolResult execute(ToolCall call, ToolScope scope) {
         String name = call.name();
         if (!allowedNames.getOrDefault(scope.task(), List.of()).contains(name)) {
@@ -127,7 +129,6 @@ public class ToolRegistry {
                 case "checkPlan" -> checkPlan(call, args, scope);
                 default -> ToolResult.error(name, call.callId(), "Unknown tool.");
             };
-            scope.recordRetrieval(result);
             return result;
         } catch (DomainException e) {
             return new ToolResult(name, call.callId(), false, null, e.messages(), Set.of(), Set.of(), "error");

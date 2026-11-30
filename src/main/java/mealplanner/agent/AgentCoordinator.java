@@ -26,16 +26,16 @@ public class AgentCoordinator {
     public static final int MAX_NEXT_STEPS = 5;
 
     private final LLMClient model;
-    private final ToolRegistry tools;
+    private final ToolExecutor tools;
     private final Duration totalTimeout;
 
-    public AgentCoordinator(LLMClient model, ToolRegistry tools, Duration totalTimeout) {
+    public AgentCoordinator(LLMClient model, ToolExecutor tools, Duration totalTimeout) {
         this.model = model;
         this.tools = tools;
         this.totalTimeout = totalTimeout;
     }
 
-    public ToolRegistry tools() {
+    public ToolExecutor tools() {
         return tools;
     }
 
@@ -68,6 +68,7 @@ public class AgentCoordinator {
                     } else {
                         ToolCall call = toolStep.calls().get(0);
                         ToolResult result = tools.execute(call, scope);
+                        scope.recordRetrieval(result);   // trust exactly what the model is shown
                         results.add(result);
                         steps.add(TraceStep.tool(step, call, result));
                     }

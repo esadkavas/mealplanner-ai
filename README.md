@@ -144,6 +144,8 @@ The behavioural tests (Stage 3) use this mode:
 java -jar build/libs/mealplanner.jar cli --data data/json-demo --json --script samples/cli-basic.txt
 ```
 
+For behavioural testing only, `--fault` simulates problems so you can check how the agent copes. A tool can be made `unavailable` (or `unavailable-once` for its first call in each request), `empty`, `irrelevant` (results that do not match the call) or `malformed` (corrupted data). The model can be made to fail with `model=malformed-first` (the first model step is unusable) or `model=unavailable`. Example: `cli --fault searchRecipes=unavailable-once,model=malformed-first`. The session header always shows `TEST MODE - simulated faults: ...`, and the option is rejected outside the CLI.
+
 ## Features
 
 | ID | Feature | Type | GUI | CLI |

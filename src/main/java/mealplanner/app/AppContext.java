@@ -5,6 +5,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 import mealplanner.agent.AgentCoordinator;
+import mealplanner.agent.FaultInjectingTools;
+import mealplanner.agent.FaultPlan;
+import mealplanner.agent.LLMClient;
+import mealplanner.agent.ToolExecutor;
 import mealplanner.agent.ToolRegistry;
 import mealplanner.domain.AppState;
 import mealplanner.domain.Catalogue;
@@ -12,6 +16,7 @@ import mealplanner.domain.MealEntry;
 import mealplanner.domain.MealPlan;
 import mealplanner.domain.Recipe;
 import mealplanner.facade.PlannerFacade;
+import mealplanner.llm.FaultInjectingLLMClient;
 import mealplanner.llm.GeminiAdapter;
 import mealplanner.llm.LoggingLLMClient;
 import mealplanner.persistence.DataDirectoryLock;
@@ -43,6 +48,14 @@ public final class AppContext implements AutoCloseable {
     }
 
     public static AppContext start(AppConfig config) throws StorageException {
+        return start(config, FaultPlan.NONE);
+    }
+
+    /**
+     * Starts the application. {@code faults} is for behavioural testing only (CLI --fault): it
+     * wraps the tools and/or the model in fault-injecting Decorators; normal use passes NONE.
+     */
+    public static AppContext start(AppConfig config, FaultPlan faults) throws StorageException {
         Catalogue catalogue = SeedData.loadCatalogue();
         ConstraintValidator validator = new ConstraintValidator(catalogue);
         RecipeService recipes = new RecipeService(validator);
@@ -65,7 +78,12 @@ public final class AppContext implements AutoCloseable {
             if (aiProblem == null) {
                 llm = new LoggingLLMClient(new GeminiAdapter(config.geminiApiKey(), config.geminiModel(),
                         config.geminiBaseUrl(), config.callTimeout()), config.dataDir().resolve("logs").resolve("agent.log"));
-                agent = new AgentCoordinator(llm, new ToolRegistry(recipes, plans, validator), config.totalTimeout());
+                LLMClient model = faults.model() == null ? llm : new FaultInjectingLLMClient(llm, faults.model());
+                ToolExecutor tools = new ToolRegistry(recipes, plans, validator);
+                if (!faults.tools().isEmpty()) {
+                    tools = new FaultInjectingTools(tools, faults.tools());
+                }
+                agent = new AgentCoordinator(model, tools, config.totalTimeout());
             }
             PlannerFacade facade = new PlannerFacade(state, store, validator, recipes, plans, shopping, agent, aiProblem);
             return new AppContext(config, lock, facade, llm);
