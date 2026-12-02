@@ -57,3 +57,21 @@ test {
         exceptionFormat 'full'
     }
 }
+
+// Test coverage report (Stage 3):  ./gradlew test jacocoTestReport -Pcoverage
+// Report: build/reports/jacoco/test/html/index.html (also XML and CSV next to it).
+// Applied only with -Pcoverage, so the normal build needs no extra downloads.
+if (project.hasProperty('coverage')) {
+    apply plugin: 'jacoco'
+    test {
+        finalizedBy 'jacocoTestReport'
+    }
+    jacocoTestReport {
+        dependsOn test
+        reports {
+            html.required = true
+            xml.required = true
+            csv.required = true
+        }
+    }
+}
