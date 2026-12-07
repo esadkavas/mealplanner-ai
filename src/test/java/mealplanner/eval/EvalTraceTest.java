@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import io.opentelemetry.sdk.trace.data.SpanData;
@@ -135,8 +136,74 @@ public class EvalTraceTest {
             assertFalse(output.contains(KEY));
             assertTrue(output.length() <= 16_000);
             assertTrue(JSON.readTree(output).isArray());
-            assertTrue(output.contains("[truncated]"));
+            assertTrue(output.contains("characters omitted ...]"));
             assertEquals(Boolean.TRUE, model.getAttributes().get(AttributeKey.booleanKey("gen_ai.output.messages.truncated")));
+        }
+    }
+
+    @Test
+    public void longRoutingContextKeepsTheCurrentMessageAndTheStartOfTheContext() throws Exception {
+        try (GeminiFixture gemini = new GeminiFixture(); AppContext app = start(gemini)) {
+            EvalSession session = new EvalSession(app.facade(), app.model(), Clock.systemUTC(), Duration.ofSeconds(4));
+            for (int i = 0; i < 4; i++) {
+                gemini.text(JSON.createObjectNode().put("operation", "unsupported")
+                        .put("message", "Earlier answer. ".repeat(120)).toString());
+                session.answer("Earlier request. ".repeat(110));
+            }
+            gemini.text("{\"operation\":\"show_pantry\"}");
+            String currentMessage = "What is in my pantry right now?";
+            var exporter = InMemorySpanExporter.create();
+            try (EvalTrace trace = new EvalTrace(exporter)) {
+                trace.invoke(() -> session.answer(currentMessage));
+                assertTrue(trace.delivered());
+                SpanData model = exporter.getFinishedSpanItems().getFirst();
+                String input = attr(model, "gen_ai.input.messages");
+                JsonNode messages = JSON.readTree(input);
+                assertEquals(2, messages.size());
+                assertEquals("system", messages.get(0).path("role").asText());
+                assertEquals("user", messages.get(1).path("role").asText());
+                String context = messages.get(1).path("content").asText();
+                assertTrue(context.startsWith("{\"today\":"));
+                assertTrue(context.contains("characters omitted ...]"));
+                assertTrue(context.endsWith("\"currentMessage\":\"" + currentMessage + "\"}"));
+                assertTrue(input.length() <= 16_000);
+                assertEquals(Boolean.TRUE, model.getAttributes().get(
+                        AttributeKey.booleanKey("gen_ai.input.messages.truncated")));
+            }
+        }
+    }
+
+    @Test
+    public void truncationShortensTheLongestBodiesAndKeepsAllToolMessages() throws Exception {
+        ArrayNode messages = JSON.createArrayNode();
+        messages.addObject().put("role", "user").put("content", "original request");
+        messages.addObject().put("role", "tool").put("tool_call_id", "first-tool")
+                .put("content", "first start " + "🙂".repeat(12_000) + " first end");
+        messages.addObject().put("role", "tool").put("tool_call_id", "second-tool")
+                .put("content", "second start " + "\"".repeat(12_000) + " second end");
+        messages.addObject().put("role", "tool").put("tool_call_id", "latest-tool")
+                .put("content", "newest tool result");
+        var exporter = InMemorySpanExporter.create();
+        try (EvalTrace trace = new EvalTrace(exporter)) {
+            trace.invoke(() -> {
+                new TraceAttributes("").messages(Span.current(), "gen_ai.input.messages", messages);
+                return EvalSession.Reply.ok("");
+            });
+            assertTrue(trace.delivered());
+            String input = attr(exporter.getFinishedSpanItems().getFirst(), "gen_ai.input.messages");
+            assertTrue(input.length() <= 16_000);
+            JsonNode captured = JSON.readTree(input);
+            assertEquals(4, captured.size());
+            assertEquals(messages.get(0), captured.get(0));
+            assertEquals(messages.get(3), captured.get(3));
+            for (int i = 1; i <= 2; i++) {
+                String label = i == 1 ? "first" : "second";
+                assertEquals(label + "-tool", captured.get(i).path("tool_call_id").asText());
+                String body = captured.get(i).path("content").asText();
+                assertTrue(body.startsWith(label + " start "));
+                assertTrue(body.endsWith(" " + label + " end"));
+                assertTrue(body.contains("characters omitted ...]"));
+            }
         }
     }
 

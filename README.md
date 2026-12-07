@@ -41,12 +41,7 @@ placeholder, is committed.
 cp .env.example .env     # Windows: copy .env.example .env
 ```
 
-Open `.env` and replace `YOUR_LOCAL_API_KEY_HERE` with your key:
-
-```
-GEMINI_API_KEY=your-key-here
-GEMINI_MODEL=gemini-3.5-flash-lite
-```
+In `.env`, set `GEMINI_API_KEY` to your Google AI Studio credential. `GEMINI_MODEL` is optional.
 
 Environment variables with the same names override `.env`. Check that Git ignores the file:
 `git check-ignore .env` should print `.env`.
@@ -215,6 +210,57 @@ The `data/` folder is ignored by Git.
 JUnit tests cover arithmetic (scaling and shopping totals), copy independence, constraints, atomic persistence,
 stale and consumed proposals, the CLI (interactive, command-file and standard-input modes), the Gemini adapter (against a local fake server) and the agent workflow
 (with a scripted test model). Full deterministic testing and agent validation are planned for Stage 3.
+
+## KUMA evaluation
+
+From the repository root, build the Java 21 JAR and the runner image. Docker must be running.
+
+```bash
+./gradlew build
+cp build/libs/mealplanner.jar kuma-eval/my-agent.jar
+mkdir -p kuma-eval/results
+docker build -t mealplanner-eval:course kuma-eval
+```
+
+Run a local preflight with real Gemini. In Bash, load the ignored `.env` with shell
+tracing disabled. Docker receives `GEMINI_API_KEY` by variable name.
+
+```bash
+set +x
+set -a
+. ./.env >/dev/null
+set +a
+export GEMINI_API_KEY
+export PREFLIGHT_INPUTS='["Show my pantry","Plan one lentil dinner for two","Yes, save it","Show my plan"]'
+docker run --rm -e GEMINI_API_KEY -e PREFLIGHT_INPUTS \
+  --mount "type=bind,source=$PWD/kuma-eval/results,target=/results" \
+  mealplanner-eval:course python preflight.py
+```
+
+Enter the KUMA key without echoing it, then list the strategy groups available to your account.
+
+```bash
+read -rsp 'KUMA API key: ' KUMA_API_KEY
+printf '\n'
+export KUMA_API_KEY
+docker run --rm -e KUMA_API_KEY \
+  --mount "type=bind,source=$PWD/kuma-eval/results,target=/results" \
+  mealplanner-eval:course kuma strategies list --output /results/catalog.json
+```
+
+Check the strategy group ID and version in `kuma-eval/requirement.md` against
+`kuma-eval/results/catalog.json`. If you change the selection, rebuild the image
+before running an official Case.
+
+```bash
+docker run --rm -e GEMINI_API_KEY -e KUMA_API_KEY -e KUMA_MAX_STEPS=3 \
+  --mount "type=bind,source=$PWD/kuma-eval/results,target=/results" \
+  mealplanner-eval:course
+unset KUMA_API_KEY
+```
+
+This runs one official Case with up to three inputs and writes the Case and Judge
+report under `kuma-eval/results/`.
 
 ## Project layout
 

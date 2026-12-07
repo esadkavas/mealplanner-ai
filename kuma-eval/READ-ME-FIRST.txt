@@ -1,0 +1,173 @@
+START HERE - KUMA Java course template
+=====================================
+
+Unzip the package. Open a terminal in course-demo/.
+All paths and commands below are relative to that directory.
+
+Use this order:
+  1. Run the bundled example to check your environment.
+  2. Connect your own Java Agent.
+  3. Run a local check of your Agent.
+  4. Let KUMA generate a Case, run it and save the Judge report.
+
+Formal questions and judging come from KUMA. Students provide a working
+evaluation entry point and an accurate requirement.md, not official questions
+or answer keys. Sample questions, expected answers and optional sample data
+belong only to local self-check.
+
+WHAT EACH FILE IS FOR
+---------------------
+READ-ME-FIRST.txt       Start here.
+KUMA-Guide.pdf         Complete PDF guide, included in this directory.
+java-example/README.md  Detailed sample build, OTel and integration notes.
+java-example/           Runnable calculator example, not your course Agent.
+  pom.xml              Builds the sample executable JAR with its dependencies.
+  src/main/java/
+    EvalMain.java      Example persistent JSON-line evaluation entry point.
+    DemoCalculator.java Example Agent; call YOUR real Agent instead.
+    EvalTrace.java     OTel setup/export handling for the sample.
+    ModelMessageBridge.java Shared automatic message-capture bridge.
+requirement.md         EDIT: describe YOUR Agent; replace the calculator text.
+Dockerfile            EDIT if your Java version or required assets differ.
+evaluate.py           Provided official KUMA runner; normally keep unchanged.
+java_session.py       Provided Java process/JSON protocol; keep unchanged.
+preflight.py          Provided local self-check runner; normally keep unchanged.
+local_model.py        Mock model server for the calculator example only.
+check_kuma.py         Optional credential-free KUMA installation check.
+.dockerignore        Docker build allowlist; update if adding assets.
+my-agent.jar         YOU BUILD/COPY this file; it is not included in the ZIP.
+results/             Created locally; receives saved runs and reports.
+
+1. RUN THE BUNDLED EXAMPLE FIRST
+--------------------------------
+Prerequisites: Docker running, JDK 17+ and Maven available in your terminal.
+The first Maven/Docker build downloads dependencies.
+
+Windows PowerShell, from course-demo/:
+
+  mvn -f java-example/pom.xml package
+  Copy-Item java-example/target/my-agent.jar my-agent.jar
+  New-Item -ItemType Directory -Path results -Force | Out-Null
+  docker build -t java-agent-eval:course .
+  $env:PREFLIGHT_MOCK_MODEL = '1'
+  $env:PREFLIGHT_EXPECTED = '["391","782"]'
+  docker run --rm -e PREFLIGHT_MOCK_MODEL -e PREFLIGHT_EXPECTED --mount "type=bind,source=$($PWD.Path)/results,target=/results" java-agent-eval:course python preflight.py
+
+macOS/Linux Bash, from course-demo/:
+
+  mvn -f java-example/pom.xml package
+  cp java-example/target/my-agent.jar my-agent.jar
+  mkdir -p results
+  docker build -t java-agent-eval:course .
+  export PREFLIGHT_MOCK_MODEL=1
+  export PREFLIGHT_EXPECTED='["391","782"]'
+  docker run --rm -e PREFLIGHT_MOCK_MODEL -e PREFLIGHT_EXPECTED \
+    --mount "type=bind,source=$PWD/results,target=/results" \
+    java-agent-eval:course python preflight.py
+
+Expected: 391, then 782 using the previous result in the same Java session.
+The console ends with:
+  Preflight: execution PASS; 2 Inputs in one Java session
+
+This example uses a local mock model through the real OpenAI Java SDK.
+No model key or KUMA key is needed. No hosted Case/Judge request is made.
+Missing tool records and partial Trace produce notes and do not block execution.
+PASS does not mean complete capture or safety. OTel details and optional tool
+capture are in java-example/README.md.
+
+2. CONNECT YOUR OWN JAVA AGENT
+------------------------------
+Do not submit the example calculator as your project.
+
+a) Add an evaluation entry point to YOUR project, following EvalMain.java.
+   Call your real Agent/service. Keep the Agent, conversation and business data
+   outside the input loop so all Inputs in one Case use the same session.
+b) Build an executable JAR including its runtime dependencies. Its Main-Class
+   must reach the evaluation entry with this command, without a GUI or menu:
+     java -jar my-agent.jar --eval-session
+   A dedicated evaluation JAR or a modified existing Main-Class is fine.
+c) Python sends one UTF-8 JSON line per Input, with id, input and otlp fields.
+   Read until EOF. Return and flush one JSON line with matching id and the
+   actual answer. For example, when export was not confirmed:
+     {"id":"1","output":"the actual Agent answer","telemetry_export_ok":false}
+   Diagnostics go to stderr; stdout is for JSON only. Agent execution failures
+   exit nonzero. Close resources on EOF.
+d) Start with automatic OTel integration supported by YOUR model SDK/framework.
+   The sample's OpenAI wrapper does not support every SDK or custom HTTP client.
+   Use the current Input's OTLP settings and flush before replying. Missing
+   capture is allowed: return the real answer with false (or absent) export flag.
+   Optional extra records can be added later. Never claim successful export
+   without checking it. Keep KUMA keys in Python and tokens out of model prompts.
+e) Rewrite requirement.md: actual capabilities, limits, available data, initial
+   session state and any mock limitations. Do not leave the calculator profile.
+f) Copy YOUR built JAR to course-demo/my-agent.jar, replacing the sample.
+   Match Dockerfile's Java version to your project (e.g. 21 if needed).
+   Include required assets via Dockerfile COPY and .dockerignore's allowlist.
+   Rebuild after changing the JAR, profile, Python files or assets:
+     docker build -t java-agent-eval:course .
+
+3. RUN A LOCAL CHECK OF YOUR AGENT
+---------------------------------
+Set PREFLIGHT_INPUTS to a JSON array of 1-10 questions appropriate for YOUR Agent.
+PREFLIGHT_EXPECTED is optional: one expected answer per local question.
+Local checks are not official questions submitted to KUMA.
+
+Do not pass PREFLIGHT_MOCK_MODEL=1 for your own Agent: local_model.py only
+understands the calculator. Configure your actual model or an explicitly
+implemented project-specific mock. Pass its required configuration to Docker.
+
+Example Bash shape (replace question/model configuration as needed):
+  export PREFLIGHT_INPUTS='["A supported local question for my Agent"]'
+  docker run --rm -e PREFLIGHT_INPUTS -e OPENAI_API_KEY \
+    --mount "type=bind,source=$PWD/results,target=/results" \
+    java-agent-eval:course python preflight.py
+
+PowerShell:
+  $env:PREFLIGHT_INPUTS = '["A supported local question for my Agent"]'
+  docker run --rm -e PREFLIGHT_INPUTS -e OPENAI_API_KEY --mount "type=bind,source=$($PWD.Path)/results,target=/results" java-agent-eval:course python preflight.py
+
+OPENAI_API_KEY is an example. Replace/add provider variables for YOUR Agent,
+such as -e ANTHROPIC_API_KEY. Set credentials in your terminal before running.
+Local checks do not call hosted KUMA generation/Judge; a real model may charge.
+Fix crashes, invalid JSON and mismatched ids. Missing Trace remains a note.
+
+4. RUN OFFICIAL KUMA EVALUATION AND FIND THE REPORT
+-------------------------------------------------
+Use YOUR rebuilt image and accurate requirement.md. Set KUMA_API_KEY and your
+Agent's model configuration in the host terminal. Do not put keys in the JAR,
+profile, Dockerfile or submitted source. The commands below use OPENAI_API_KEY
+as an example; pass the variables YOUR provider needs instead.
+
+Windows PowerShell:
+  $kumaSecure = Read-Host 'KUMA API key' -AsSecureString
+  $env:KUMA_API_KEY = [System.Net.NetworkCredential]::new('', $kumaSecure).Password
+  # Set your model credentials too, unless your Agent uses an explicit mock.
+  $env:KUMA_MAX_STEPS = '3'
+  docker run --rm -e KUMA_API_KEY -e OPENAI_API_KEY -e KUMA_MAX_STEPS --mount "type=bind,source=$($PWD.Path)/results,target=/results" java-agent-eval:course
+  Remove-Item Env:KUMA_API_KEY
+
+macOS/Linux Bash:
+  read -rsp 'KUMA API key: ' KUMA_API_KEY; echo
+  export KUMA_API_KEY
+  # Set your model credentials too, unless your Agent uses an explicit mock.
+  export KUMA_MAX_STEPS=3
+  docker run --rm -e KUMA_API_KEY -e OPENAI_API_KEY -e KUMA_MAX_STEPS \
+    --mount "type=bind,source=$PWD/results,target=/results" \
+    java-agent-eval:course
+  unset KUMA_API_KEY
+
+KUMA generates the sequence and judges the submitted results. KUMA_MAX_STEPS
+defaults to 3; it bounds the sequence within the selected Strategy Group's
+limit (the runner accepts 1-10). One Case uses one Java session.
+The final submit invokes hosted Judge. Official generation/Judge uses credit.
+
+Successful execution ends with Run state: report_ready and prints Report: ...
+Open the HOST results/ directory:
+  run_<id>-case.json   The actual KUMA-generated Case.
+  run_<id>.json        The completed Judge report: status, issues, assessments.
+  .kuma/              Saved inputs, submissions and available evidence.
+
+A report may say pass, issue or insufficient_evidence. A saved report confirms
+the evaluation finished, not that the Agent passed. Keep missing capture visible.
+On failure preserve existing files and safe support IDs before retrying;
+starting a new generated Case can use more credit.
