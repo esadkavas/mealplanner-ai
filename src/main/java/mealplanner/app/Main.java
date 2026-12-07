@@ -10,6 +10,7 @@ import javax.swing.JOptionPane;
 import javax.swing.SwingUtilities;
 
 import mealplanner.agent.FaultPlan;
+import mealplanner.eval.EvalMain;
 import mealplanner.llm.ConnectionCheck;
 import mealplanner.llm.GeminiAdapter;
 import mealplanner.llm.LoggingLLMClient;
@@ -36,6 +37,9 @@ public final class Main {
     }
 
     public static void main(String[] args) {
+        if (args.length == 1 && "--eval-session".equals(args[0])) {
+            System.exit(EvalMain.run());
+        }
         String mode = null;
         Path dataDir = null;
         String script = null;
@@ -92,6 +96,7 @@ public final class Main {
     private static String usage() {
         return """
                 Usage: java -jar build/libs/mealplanner.jar [gui|cli|llm-check] [--data DIR] [--script FILE]
+                  --eval-session  start a headless KUMA JSON-line session
                   gui        open the desktop window (default)
                   cli        start the interactive command-line session (commands can also be piped in)
                   cli --script FILE

@@ -1,0 +1,418 @@
+package mealplanner.eval;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import mealplanner.agent.LLMClient;
+import mealplanner.agent.LLMException;
+import mealplanner.domain.AppState;
+import mealplanner.domain.MealSlot;
+import mealplanner.domain.PlanRequest;
+import mealplanner.domain.PreferenceProfile;
+import mealplanner.domain.Recipe;
+import mealplanner.facade.AiOutcome;
+import mealplanner.facade.PlannerFacade;
+import mealplanner.facade.Proposal;
+import mealplanner.facade.Result;
+import mealplanner.service.PantryInput;
+import mealplanner.service.ProfileInput;
+import mealplanner.service.SearchFilter;
+import mealplanner.ui.TextFormat;
+
+final class EvalSession {
+    static final Duration ROUTING_BUDGET = Duration.ofSeconds(12);
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String CAPABILITIES = "I can recommend recipes, create or revise meal plans, suggest ingredient "
+            + "substitutions, view or update preferences and pantry, list or search recipes, and make a shopping list.";
+    private static final String CONFIRMATION = "Reply 'yes' to save it or 'no' to discard it.";
+    private static final Pattern CONFIRM = Pattern.compile("(?:yes(?: please| save(?: it)?)?|save it|confirm)");
+    private static final Pattern DECLINE = Pattern.compile("(?:no(?: thanks| discard(?: it)?)?|discard it|cancel)");
+    private static final int HISTORY_TURNS = 4;
+    private static final int HISTORY_ANSWER_LIMIT = 3500;
+
+    private final PlannerFacade facade;
+    private final EvalRouter router;
+    private final Clock clock;
+    private final Duration routingTimeout;
+    private final Deque<Turn> history = new ArrayDeque<>();
+    private Pending pending;
+
+    EvalSession(PlannerFacade facade, LLMClient model, Clock clock, Duration routingTimeout) {
+        this.facade = facade;
+        this.router = new EvalRouter(model);
+        this.clock = clock;
+        this.routingTimeout = routingTimeout;
+    }
+
+    Reply answer(String message) {
+        Instant routingDeadline = Instant.now().plus(routingTimeout);
+        AppState state = facade.snapshot();
+        Reply reply;
+        try {
+            reply = handleMessage(message, state, routingDeadline);
+        } catch (LLMException e) {
+            reply = new Reply(e.kind() == LLMException.Kind.FORMAT
+                    ? "I couldn't interpret that request. Please rephrase it."
+                    : TextFormat.errors(Result.failure(e.getMessage())), true);
+        } catch (DateTimeParseException e) {
+            reply = Reply.ok("Please specify the plan start date in YYYY-MM-DD format.");
+        } catch (InvalidRoute e) {
+            reply = Reply.ok("I couldn't use the routing result. Please clarify " + e.getMessage() + ".");
+        } catch (RuntimeException e) {
+            System.err.println("MealPlanner could not complete an evaluation input.");
+            reply = new Reply("MealPlanner could not complete this request.", true);
+        }
+
+        String response = reply.text();
+        if (facade.snapshot().getRevision() != state.getRevision()) {
+            response += "\n\nChanges saved.";
+        } else {
+            response += "\n\nNothing was saved.";
+        }
+        if (pending != null) {
+            response += "\n" + CONFIRMATION;
+        }
+        history.addLast(new Turn(shorten(message, PlannerFacade.MAX_REQUEST_CHARS), shorten(response, HISTORY_ANSWER_LIMIT)));
+        if (history.size() > HISTORY_TURNS) {
+            history.removeFirst();
+        }
+        return new Reply(response, reply.failed());
+    }
+
+    private Reply handleMessage(String message, AppState state, Instant routingDeadline) throws LLMException {
+        String confirmation = message.strip().toLowerCase(Locale.ROOT)
+                .replaceAll("[,.!?]+", " ").replaceAll("\\s+", " ").strip();
+        if (pending != null && CONFIRM.matcher(confirmation).matches()) {
+            return resolvePending(true);
+        }
+        if (pending != null && DECLINE.matcher(confirmation).matches()) {
+            return resolvePending(false);
+        }
+        if (message.isBlank() || message.length() > PlannerFacade.MAX_REQUEST_CHARS) {
+            return Reply.ok("Please send a request of 1 to " + PlannerFacade.MAX_REQUEST_CHARS + " characters.");
+        }
+        return dispatch(router.route(routingContext(state, message), routingDeadline), state);
+    }
+
+    private ObjectNode routingContext(AppState state, String message) {
+        ObjectNode context = JSON.createObjectNode().put("today", LocalDate.now(clock).toString());
+        context.put("preferences", TextFormat.profile(state.getProfile()));
+        context.put("pantry", TextFormat.pantry(state.getPantry(), facade.catalogue()));
+        context.put("pendingPreview", pending != null);
+        ArrayNode plans = context.putArray("savedPlans");
+        state.getPlans().values().forEach(plan -> {
+            ObjectNode item = plans.addObject().put("id", state.planAlias(plan.getId()))
+                    .put("summary", TextFormat.planLine(state, plan));
+            ArrayNode meals = item.putArray("meals");
+            plan.getMeals().forEach(meal -> meals.add(plan.dateOf(meal.getDay()) + " " + meal.getSlot().label()
+                    + " " + meal.getRecipeSnapshot().getTitle()));
+        });
+        ArrayNode recipes = context.putArray("recipes");
+        state.getRecipes().values().forEach(recipe -> {
+            ObjectNode item = recipes.addObject().put("id", state.recipeAlias(recipe.getId()))
+                    .put("title", recipe.getTitle());
+            ArrayNode ingredients = item.putArray("ingredients");
+            recipe.getIngredients().forEach(amount -> ingredients.add(amount.ingredientId()));
+        });
+        ArrayNode ingredients = context.putArray("catalogue");
+        facade.catalogue().all().forEach(item ->
+                ingredients.add(item.id() + " (" + item.name() + ", " + facade.catalogue().unitLabel(item.id()) + ")"));
+        ArrayNode turns = context.putArray("recentTurns");
+        history.forEach(turn -> turns.addObject().put("user", turn.user()).put("assistant", turn.assistant()));
+        return context.put("currentMessage", message);
+    }
+
+    private Reply dispatch(JsonNode node, AppState state) {
+        Route route = new Route(node);
+        return switch (route.text("operation")) {
+            case "recommend" -> {
+                route.fields("request");
+                var result = facade.recommend(route.text("request"));
+                yield result.isSuccess()
+                        ? Reply.ok(result.message() + "\n\n" + TextFormat.recommendations(result.data(), facade.catalogue()))
+                        : resultReply(result);
+            }
+            case "create_plan" -> {
+                route.fields("startDate", "days", "slots", "servings", "noRepeat", "wishes");
+                yield preview(facade.createPlan(planRequest(route), route.optionalText("wishes", "")), state);
+            }
+            case "revise_plan" -> {
+                route.fields("planId", "request");
+                yield preview(facade.revisePlan(route.reference("planId", "P"), route.text("request")), state);
+            }
+            case "substitute" -> {
+                route.fields("recipeId", "ingredientId", "request");
+                yield preview(facade.substitute(route.reference("recipeId", "R"), route.text("ingredientId"),
+                        route.text("request")), state);
+            }
+            case "show_preferences" -> {
+                route.fields();
+                yield Reply.ok(TextFormat.profile(state.getProfile()));
+            }
+            case "update_preferences" -> Reply.ok(preferencesPreview(route, state.getProfile()));
+            case "show_pantry" -> {
+                route.fields();
+                yield Reply.ok(TextFormat.pantry(state.getPantry(), facade.catalogue()));
+            }
+            case "update_pantry" -> Reply.ok(pantryPreview(route));
+            case "list_recipes" -> {
+                route.fields();
+                yield Reply.ok(recipeList(state, List.copyOf(state.getRecipes().values())));
+            }
+            case "search_recipes" -> {
+                route.fields("text", "ingredientIds", "maxMinutes", "pantryOnly");
+                var result = facade.search(new SearchFilter(route.optionalText("text", ""),
+                        route.strings("ingredientIds", List.of()), route.optionalInteger("maxMinutes", null),
+                        route.optionalFlag("pantryOnly", false)));
+                yield result.isSuccess()
+                        ? Reply.ok(result.message() + "\n" + recipeList(state, result.data())) : resultReply(result);
+            }
+            case "show_plan" -> {
+                route.fields("planId");
+                yield Reply.ok(state.findPlan(route.reference("planId", "P")).map(plan -> TextFormat.plan(state, plan))
+                        .orElse("No saved plan matches that ID."));
+            }
+            case "shopping_list" -> {
+                route.fields("planId");
+                var result = facade.shopping(route.reference("planId", "P"));
+                yield result.isSuccess() ? Reply.ok(TextFormat.shopping(state, result.data())) : resultReply(result);
+            }
+            case "confirm_pending", "discard_pending" -> {
+                route.fields();
+                yield resolvePending(route.text("operation").equals("confirm_pending"));
+            }
+            case "clarify" -> {
+                route.fields("message");
+                yield Reply.ok(route.text("message"));
+            }
+            case "unsupported" -> {
+                route.fields("message");
+                String reason = route.optionalText("message", "That request is outside MealPlanner's supported operations.");
+                yield Reply.ok(reason + "\n\n" + CAPABILITIES);
+            }
+            default -> throw new InvalidRoute("which MealPlanner operation you want");
+        };
+    }
+
+    private static PlanRequest planRequest(Route route) {
+        EnumSet<MealSlot> slots = EnumSet.noneOf(MealSlot.class);
+        for (String label : route.strings("slots", null)) {
+            MealSlot slot = MealSlot.parse(label);
+            if (slot == null || !slots.add(slot)) {
+                throw new InvalidRoute("the distinct meal slots (breakfast, lunch or dinner)");
+            }
+        }
+        return new PlanRequest(LocalDate.parse(route.text("startDate")), route.integer("days"), slots,
+                route.integer("servings"), route.flag("noRepeat"));
+    }
+
+    private String preferencesPreview(Route route, PreferenceProfile profile) {
+        route.fields("diet", "excludedIds", "servings", "maxMinutes");
+        if (route.node().size() == 1) {
+            throw new InvalidRoute("which preference to change");
+        }
+        ProfileInput update = new ProfileInput(route.optionalText("diet", profile.diet().label()),
+                route.strings("excludedIds", List.copyOf(profile.excludedIds())),
+                route.optionalInteger("servings", profile.householdServings()).toString(),
+                route.optionalInteger("maxMinutes", profile.maxMinutes()).toString());
+        var check = facade.validator().profile(update);
+        if (!check.isStructurallyValid()) {
+            return String.join("\n", check.structuralErrors());
+        }
+        setPending(new Pending(() -> facade.updateProfile(update), () -> {}));
+        return "Preferences preview\n" + TextFormat.profile(facade.validator().toProfile(update));
+    }
+
+    private String pantryPreview(Route route) {
+        route.fields("action", "ingredientId", "quantity");
+        String id = route.text("ingredientId").toLowerCase(Locale.ROOT);
+        String action = route.text("action");
+        PantryInput update = switch (action) {
+            case "set" -> PantryInput.set(id, route.text("quantity"));
+            case "remove" -> {
+                route.fields("action", "ingredientId");
+                yield PantryInput.remove(id);
+            }
+            default -> throw new InvalidRoute("whether to set or remove the pantry entry");
+        };
+        var check = facade.validator().pantry(update);
+        if (!check.isStructurallyValid()) {
+            return String.join("\n", check.structuralErrors());
+        }
+        if (update.action() == PantryInput.Action.REMOVE && !facade.snapshot().getPantry().containsKey(id)) {
+            return facade.catalogue().nameOf(id) + " is not in the pantry.";
+        }
+        setPending(new Pending(() -> facade.updatePantry(update), () -> {}));
+        return update.action() == PantryInput.Action.SET
+                ? "Pantry preview: set " + facade.catalogue().nameOf(id) + " to " + update.quantity()
+                        + " " + facade.catalogue().unitLabel(id) + "."
+                : "Pantry preview: remove " + facade.catalogue().nameOf(id) + ".";
+    }
+
+    private Reply preview(Result<Proposal> result, AppState state) {
+        if (!result.isSuccess()) {
+            return resultReply(result);
+        }
+        Proposal proposal = result.data();
+        setPending(new Pending(() -> facade.accept(proposal), () -> facade.reject(proposal)));
+        return Reply.ok(TextFormat.proposal(state, proposal, facade.catalogue()));
+    }
+
+    private Reply resolvePending(boolean confirm) {
+        if (pending == null) {
+            return Reply.ok("There is no preview waiting.");
+        }
+        if (confirm) {
+            Pending current = pending;
+            pending = null;
+            return resultReply(current.save().get());
+        }
+        discardPending();
+        return Reply.ok("Preview discarded.");
+    }
+
+    private void setPending(Pending next) {
+        discardPending();
+        pending = next;
+    }
+
+    private void discardPending() {
+        if (pending != null) {
+            pending.discard().run();
+            pending = null;
+        }
+    }
+
+    private String recipeList(AppState state, List<Recipe> recipes) {
+        if (recipes.isEmpty()) {
+            return "No recipes to show.";
+        }
+        return String.join("\n", recipes.stream()
+                .map(recipe -> TextFormat.recipeLine(state, recipe, facade.isEligible(recipe))).toList());
+    }
+
+    private static Reply resultReply(Result<?> result) {
+        return new Reply(result.isSuccess() ? result.message() : TextFormat.errors(result),
+                result.outcome() == AiOutcome.FAILED);
+    }
+
+    record Reply(String text, boolean failed) {
+        static Reply ok(String text) {
+            return new Reply(text, false);
+        }
+    }
+
+    private static String shorten(String text, int limit) {
+        return text.length() <= limit ? text : text.substring(0, limit) + "…";
+    }
+
+    private record Pending(Supplier<Result<?>> save, Runnable discard) {}
+    private record Turn(String user, String assistant) {}
+
+    private static final class InvalidRoute extends RuntimeException {
+        InvalidRoute(String field) {
+            super(field);
+        }
+    }
+
+    private record Route(JsonNode node) {
+        Route {
+            if (node == null || !node.isObject()) {
+                throw new InvalidRoute("what you want MealPlanner to do");
+            }
+        }
+
+        void fields(String... fields) {
+            List<String> allowed = List.of(fields);
+            node.fieldNames().forEachRemaining(name -> {
+                if (!name.equals("operation") && !allowed.contains(name)) {
+                    throw new InvalidRoute("the parameters for that operation");
+                }
+            });
+        }
+
+        String text(String field) {
+            JsonNode value = node.path(field);
+            if (!value.isTextual() || value.textValue().isBlank() || value.textValue().length() > PlannerFacade.MAX_REQUEST_CHARS) {
+                throw new InvalidRoute(field);
+            }
+            return value.textValue().strip();
+        }
+
+        String optionalText(String field, String fallback) {
+            if (!node.has(field)) {
+                return fallback;
+            }
+            if (fallback.isEmpty() && node.path(field).isTextual() && node.path(field).textValue().isBlank()) {
+                return fallback;
+            }
+            return text(field);
+        }
+
+        int integer(String field) {
+            JsonNode value = node.path(field);
+            if (!value.isIntegralNumber() || !value.canConvertToInt()) {
+                throw new InvalidRoute(field);
+            }
+            return value.intValue();
+        }
+
+        Integer optionalInteger(String field, Integer fallback) {
+            return node.has(field) ? Integer.valueOf(integer(field)) : fallback;
+        }
+
+        String reference(String field, String prefix) {
+            String reference = text(field);
+            if (!reference.matches("(?i)(?:" + prefix + "[0-9]{1,9}|[a-f0-9-]{4,36})")) {
+                throw new InvalidRoute(field);
+            }
+            return reference;
+        }
+
+        boolean optionalFlag(String field, boolean fallback) {
+            return node.has(field) ? flag(field) : fallback;
+        }
+
+        boolean flag(String field) {
+            JsonNode value = node.path(field);
+            if (!value.isBoolean()) {
+                throw new InvalidRoute(field);
+            }
+            return value.booleanValue();
+        }
+
+        List<String> strings(String field, List<String> fallback) {
+            if (!node.has(field) && fallback != null) {
+                return fallback;
+            }
+            JsonNode value = node.path(field);
+            if (!value.isArray() || value.size() > 100) {
+                throw new InvalidRoute(field);
+            }
+            List<String> strings = new ArrayList<>();
+            for (JsonNode entry : value) {
+                if (!entry.isTextual() || entry.textValue().isBlank() || entry.textValue().length() > 120) {
+                    throw new InvalidRoute(field);
+                }
+                strings.add(entry.textValue().strip());
+            }
+            return strings;
+        }
+    }
+}

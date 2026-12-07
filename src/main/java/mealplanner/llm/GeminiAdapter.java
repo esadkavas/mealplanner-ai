@@ -25,6 +25,7 @@ import mealplanner.agent.AgentDraft;
 import mealplanner.agent.AgentStep;
 import mealplanner.agent.LLMClient;
 import mealplanner.agent.LLMException;
+import mealplanner.agent.TaskType;
 import mealplanner.agent.TokenUsage;
 import mealplanner.agent.ToolCall;
 import mealplanner.agent.ToolResult;
@@ -131,7 +132,8 @@ public class GeminiAdapter implements LLMClient {
         ObjectNode body = MAPPER.createObjectNode();
         body.set("systemInstruction", textContent(null, context.systemPrompt()));
         ArrayNode contents = body.putArray("contents");
-        contents.add(textContent("user", finishPrompt(context)));
+        contents.add(textContent("user", context.taskType() == TaskType.EVAL_ROUTE
+                ? context.taskPrompt() : finishPrompt(context)));
         ObjectNode generation = body.putObject("generationConfig");
         generation.put("responseMimeType", "application/json");
         generation.set("responseSchema", toGeminiSchema(schema));
@@ -294,7 +296,7 @@ public class GeminiAdapter implements LLMClient {
                     "AI features need a Gemini API key. Copy .env.example to .env and set GEMINI_API_KEY.");
         }
         HttpResponse<String> response = send(body, context);
-        if (response.statusCode() == 429) {
+        if (response.statusCode() == 429 && context.taskType() != TaskType.EVAL_ROUTE) {
             // Free-tier quotas are per minute. Wait once for the delay Google suggests (if it fits in
             // the overall time limit) and retry the same request; otherwise report the rate limit.
             Duration wait = retryDelay(response.body()).orElse(DEFAULT_RATE_LIMIT_WAIT);

@@ -7,6 +7,7 @@ config.local.properties
 
 # ---- Local application data (created at runtime) ----
 data/
+/eval-data/
 *.lock
 
 # ---- Build output ----

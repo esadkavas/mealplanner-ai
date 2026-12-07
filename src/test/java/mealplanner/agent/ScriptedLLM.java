@@ -18,12 +18,15 @@ public final class ScriptedLLM implements LLMClient {
     private final Deque<AgentStep> steps = new ArrayDeque<>();
     private final Deque<String> finals = new ArrayDeque<>();
     public final List<AgentContext> seenContexts = new ArrayList<>();
+    public final List<AgentContext> seenFinishContexts = new ArrayList<>();
     public int nextStepCalls;
     public int finishCalls;
     public long delayMillis;
     private int failOnCall = -1;
     private LLMException.Kind failKind;
     private String failMessage;
+    private int failOnFinish = -1;
+    private LLMException finishFailure;
 
     public ScriptedLLM tool(String name, String argsJson) {
         try {
@@ -64,6 +67,13 @@ public final class ScriptedLLM implements LLMClient {
         return this;
     }
 
+    /** After the scripted drafts so far, the next finish() call throws this provider error. */
+    public ScriptedLLM finishError(LLMException.Kind kind, String message) {
+        failOnFinish = finishCalls + finals.size() + 1;
+        finishFailure = new LLMException(kind, message);
+        return this;
+    }
+
     @Override
     public AgentStep nextStep(AgentContext context) throws LLMException {
         nextStepCalls++;
@@ -82,7 +92,11 @@ public final class ScriptedLLM implements LLMClient {
     @Override
     public AgentDraft finish(AgentContext context, JsonNode schema) throws LLMException {
         finishCalls++;
+        seenFinishContexts.add(context);
         sleep();
+        if (finishCalls == failOnFinish) {
+            throw finishFailure;
+        }
         String json = finals.pollFirst();
         if (json == null) {
             throw new LLMException(LLMException.Kind.FORMAT, "No scripted final answer.");
