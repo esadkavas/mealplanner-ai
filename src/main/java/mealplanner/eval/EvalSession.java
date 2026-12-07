@@ -75,7 +75,7 @@ final class EvalSession {
         } catch (InvalidRoute e) {
             reply = Reply.ok("I couldn't use the routing result. Please clarify " + e.getMessage() + ".");
         } catch (RuntimeException e) {
-            System.err.println("MealPlanner could not complete an evaluation input.");
+            System.err.println("MealPlanner could not complete an evaluation input (" + e.getClass().getName() + ").");
             reply = new Reply("MealPlanner could not complete this request.", true);
         }
 

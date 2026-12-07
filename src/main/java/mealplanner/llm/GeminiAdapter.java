@@ -314,7 +314,13 @@ public class GeminiAdapter implements LLMClient {
             throw httpError(response.statusCode(), response.body());
         }
         try {
-            return MAPPER.readTree(response.body());
+            JsonNode parsed = MAPPER.readTree(response.body());
+            GeminiCallObserver observer = GeminiCallObserver.current();
+            if (observer != null && parsed != null) {
+                observer.response(parsed.path("candidates").path(0).path("content"),
+                        parsed.path("usageMetadata"), parsed.path("modelVersion").asText(""));
+            }
+            return parsed;
         } catch (JsonProcessingException e) {
             throw new LLMException(LLMException.Kind.FORMAT, "The AI provider returned a response that is not JSON.", e);
         }
@@ -336,8 +342,16 @@ public class GeminiAdapter implements LLMClient {
                 .header("x-goog-api-key", apiKey)
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
                 .build();
+        GeminiCallObserver observer = GeminiCallObserver.current();
+        if (observer != null) {
+            observer.request(modelId, body.path("systemInstruction"), body.path("contents"));
+        }
         try {
-            return http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (observer != null && response.statusCode() / 100 != 2) {
+                observer.httpFailure();
+            }
+            return response;
         } catch (HttpTimeoutException e) {
             throw new LLMException(LLMException.Kind.TIMEOUT,
                     "The AI provider did not answer within " + timeout.toSeconds() + " seconds.", e);

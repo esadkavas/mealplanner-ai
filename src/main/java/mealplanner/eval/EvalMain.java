@@ -15,9 +15,6 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import io.opentelemetry.api.trace.Span;
-import io.opentelemetry.api.trace.StatusCode;
-
 import mealplanner.app.AppConfig;
 import mealplanner.app.AppContext;
 import mealplanner.persistence.StorageException;
@@ -44,8 +41,10 @@ public final class EvalMain {
                     configured.geminiBaseUrl(), configured.callTimeout(),
                     shorter(configured.totalTimeout(), AGENT_BUDGET), caseDir);
 
-            try (AppContext app = AppContext.start(config)) {
-                EvalSession session = new EvalSession(app.facade(), app.llm(), Clock.systemDefaultZone(),
+            TraceAttributes attributes = new TraceAttributes(config.geminiApiKey());
+            try (AppContext app = AppContext.start(config, model -> new TracingLLMClient(model, attributes),
+                    tools -> new TracingToolExecutor(tools, attributes))) {
+                EvalSession session = new EvalSession(app.facade(), app.model(), Clock.systemDefaultZone(),
                         shorter(config.callTimeout(), shorter(config.totalTimeout(), EvalSession.ROUTING_BUDGET)));
                 BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
                 PrintWriter out = new PrintWriter(new OutputStreamWriter(System.out, StandardCharsets.UTF_8));
@@ -71,13 +70,7 @@ public final class EvalMain {
             EvalSession.Reply reply;
             boolean exported;
             try (EvalTrace trace = new EvalTrace(request.path("otlp"))) {
-                Span invocation = trace.startInvocation();
-                try {
-                    reply = session.answer(request.path("input").textValue());
-                    invocation.setStatus(reply.failed() ? StatusCode.ERROR : StatusCode.OK);
-                } finally {
-                    invocation.end();
-                }
+                reply = trace.invoke(() -> session.answer(request.path("input").textValue()));
                 exported = trace.delivered();
             }
             out.println(JSON.createObjectNode().put("id", request.path("id").textValue())

@@ -18,4 +18,9 @@ public interface ToolExecutor {
      * coordinator records the IDs of the result it passes to the model.
      */
     ToolResult execute(ToolCall call, ToolScope scope);
+
+    /** Records a rejected call without executing it. */
+    default ToolResult reject(ToolCall call, String reason) {
+        return ToolResult.error(call.name(), call.callId(), reason);
+    }
 }

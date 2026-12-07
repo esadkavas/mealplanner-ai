@@ -20,6 +20,7 @@ dependencies {
     implementation 'io.opentelemetry:opentelemetry-sdk:1.68.0'
     implementation 'io.opentelemetry:opentelemetry-exporter-otlp:1.68.0'
 
+    testImplementation 'io.opentelemetry:opentelemetry-sdk-testing:1.68.0'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.hamcrest:hamcrest-core:1.3'
 }

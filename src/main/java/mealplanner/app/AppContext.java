@@ -3,6 +3,7 @@ package mealplanner.app;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 import mealplanner.agent.AgentCoordinator;
 import mealplanner.agent.FaultInjectingTools;
@@ -39,12 +40,14 @@ public final class AppContext implements AutoCloseable {
     private final DataDirectoryLock lock;
     private final PlannerFacade facade;
     private final LoggingLLMClient llm;
+    private final LLMClient model;
 
-    private AppContext(AppConfig config, DataDirectoryLock lock, PlannerFacade facade, LoggingLLMClient llm) {
+    private AppContext(AppConfig config, DataDirectoryLock lock, PlannerFacade facade, LoggingLLMClient llm, LLMClient model) {
         this.config = config;
         this.lock = lock;
         this.facade = facade;
         this.llm = llm;
+        this.model = model;
     }
 
     public static AppContext start(AppConfig config) throws StorageException {
@@ -56,6 +59,17 @@ public final class AppContext implements AutoCloseable {
      * wraps the tools and/or the model in fault-injecting Decorators; normal use passes NONE.
      */
     public static AppContext start(AppConfig config, FaultPlan faults) throws StorageException {
+        return start(config, faults, UnaryOperator.identity(), UnaryOperator.identity());
+    }
+
+    /** Starts a headless session with optional decorators for its model and tools. */
+    public static AppContext start(AppConfig config, UnaryOperator<LLMClient> decorateModel,
+                                   UnaryOperator<ToolExecutor> decorateTools) throws StorageException {
+        return start(config, FaultPlan.NONE, decorateModel, decorateTools);
+    }
+
+    private static AppContext start(AppConfig config, FaultPlan faults, UnaryOperator<LLMClient> decorateModel,
+                                    UnaryOperator<ToolExecutor> decorateTools) throws StorageException {
         Catalogue catalogue = SeedData.loadCatalogue();
         ConstraintValidator validator = new ConstraintValidator(catalogue);
         RecipeService recipes = new RecipeService(validator);
@@ -74,19 +88,21 @@ public final class AppContext implements AutoCloseable {
             }
             LoggingLLMClient llm = null;
             AgentCoordinator agent = null;
+            LLMClient model = null;
             String aiProblem = config.aiProblem();
             if (aiProblem == null) {
                 llm = new LoggingLLMClient(new GeminiAdapter(config.geminiApiKey(), config.geminiModel(),
                         config.geminiBaseUrl(), config.callTimeout()), config.dataDir().resolve("logs").resolve("agent.log"));
-                LLMClient model = faults.model() == null ? llm : new FaultInjectingLLMClient(llm, faults.model());
+                model = faults.model() == null ? llm : new FaultInjectingLLMClient(llm, faults.model());
                 ToolExecutor tools = new ToolRegistry(recipes, plans, validator);
                 if (!faults.tools().isEmpty()) {
                     tools = new FaultInjectingTools(tools, faults.tools());
                 }
-                agent = new AgentCoordinator(model, tools, config.totalTimeout());
+                model = decorateModel.apply(model);
+                agent = new AgentCoordinator(model, decorateTools.apply(tools), config.totalTimeout());
             }
             PlannerFacade facade = new PlannerFacade(state, store, validator, recipes, plans, shopping, agent, aiProblem);
-            return new AppContext(config, lock, facade, llm);
+            return new AppContext(config, lock, facade, llm, model);
         } catch (StorageException | RuntimeException e) {
             lock.close();
             throw e;
@@ -124,6 +140,10 @@ public final class AppContext implements AutoCloseable {
     /** The logging LLM client, or null when AI is not configured. */
     public LoggingLLMClient llm() {
         return llm;
+    }
+
+    public LLMClient model() {
+        return model;
     }
 
     public Path dataDir() {

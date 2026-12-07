@@ -201,3 +201,51 @@ failed KUMA Input hard to diagnose.
 
 **Accepted / changed:** accepted all changes. The stderr detail (exception class name only, never its
 message) is added to the next prompt.
+
+## Step 5 - Model and tool spans in the trace (Dec 7, 2026)
+
+**Prompt (main points):** under each Input's invoke_agent span, add one span per Gemini call (routing and the
+agent's nextStep/finish calls) with the gen_ai.* names and message shapes the KUMA template uses, including
+input/output messages and token counts, and one execute_tool span per tool call with name, arguments and
+result; ERROR status on provider failures and rejected/invalid tool calls. Add them through wrappers that only
+--eval-session uses (GUI/CLI unchanged) and keep the trace context across threads. Never record the API key,
+request URLs or HTTP headers; cap message attributes at 16,000 characters and mark truncation. Print the
+exception class name (never its message) for unexpected runtime errors. Add in-memory-exporter JUnit tests,
+rebuild the template JAR, rerun the offline preflight, show the span tree and the diff. Do not commit.
+
+**Codex answered (summary):** added `TracingLLMClient`, `TracingToolExecutor` and `TraceAttributes` in
+`mealplanner.eval`, and a `GeminiCallObserver` hook in `mealplanner.llm`. GeminiAdapter reports each HTTP
+request's system instruction and contents, and each response's content, `usageMetadata` and `modelVersion`,
+to the observer only when one is set for the current call, so URLs and headers never reach the trace. Each
+model span is `chat <model>` (gen_ai.operation.name=chat, gen_ai.provider.name=gcp.gemini, request/response
+model, input/output token counts with thinking tokens counted as output, gen_ai.input.messages and
+gen_ai.output.messages); a retried HTTP attempt gets its own span. Each tool span is `execute_tool <name>`
+with gen_ai.tool.name, gen_ai.tool.call.arguments and gen_ai.tool.call.result. `AppContext.start` takes
+optional model/tool decorators (GUI/CLI pass none), and `AgentCoordinator` now sends rejected multi-call
+batches through a new `ToolExecutor.reject` default method so they are traced too (same result as before).
+`EvalTrace` now runs the Input inside a context that carries the invocation span and its tracer, and exports
+all spans of one Input in a single batch before reporting `telemetry_export_ok`. `TraceAttributes` replaces
+the API key with `[redacted]` anywhere in an attribute and caps attributes at 16,000 characters while keeping
+valid JSON, with a `<name>.truncated` flag. Four new tests in `EvalTraceTest` run the real GeminiAdapter
+against a local HTTP fixture: the plan span tree and attributes; a provider failure giving ERROR model and
+invocation spans with no key or URL in any span; rejected and unknown tool calls as ERROR tool spans; an
+oversized, key-containing message kept as valid JSON, redacted and marked truncated. `./gradlew build`: 122
+tests, 0 failures, 0 skipped. Offline KUMA preflight (template, rebuilt JAR, Gemini fixture): PASS for 6
+Inputs in one Java session; for "Plan one lentil dinner for two" KUMA reported 8 spans / 5 model / 2 tool and
+`Trace reasons: []`, with every span a direct child of `invoke_agent mealplanner`:
+routing chat, chat -> searchRecipes, execute_tool searchRecipes, chat -> checkPlan, execute_tool checkPlan,
+chat -> READY, finish chat.
+
+**How I checked it:** reviewed the diff (14 files) with Claude.
+Good: the hook in GeminiAdapter does nothing unless an observer is set, so GUI/CLI calls are unchanged; the
+API key is sent in a header and never passed to the observer, and is also redacted from attribute text as a
+second guard; the tests use the real adapter over HTTP rather than a stub, so they check what actually gets
+recorded; failed and retried calls each end their own span; the test count (118 + 4 = 122) matches the diff.
+Problem found: when the input messages of one model call exceed 16,000 characters, the cap keeps the
+beginning and cuts the end, and drops any later messages. The routing context puts `currentMessage` last,
+after the recipes, catalogue and up to four earlier turns (each answer up to 3,500 characters), and the
+agent's later calls end with the newest tool results. So in a long Case the part a reviewer most needs (the
+current request, the latest tool result) is the part that would be cut.
+
+**Accepted / changed:** accepted the design. The truncation fix (cut from the middle, never drop the last
+message) goes into the next prompt together with the kuma-eval/ setup.

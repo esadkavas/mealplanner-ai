@@ -61,7 +61,7 @@ public class AgentCoordinator {
                     List<ToolResult> results = new ArrayList<>();
                     if (toolStep.calls().size() != 1) {
                         for (ToolCall call : toolStep.calls()) {
-                            results.add(ToolResult.error(call.name(), call.callId(),
+                            results.add(tools.reject(call,
                                     "Only one tool call per step is supported. Call a single tool and wait for its result."));
                         }
                         steps.add(TraceStep.batchRejected(step, toolStep.calls()));
