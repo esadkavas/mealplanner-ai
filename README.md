@@ -271,6 +271,22 @@ unset KUMA_API_KEY GEMINI_API_KEY
 This runs one official Case with up to three inputs and writes the Case and Judge
 report under `kuma-eval/results/`.
 
+### Re-judge a saved official Case
+
+From the repository root, use the updated `mealplanner-eval:retest` image and
+export the Gemini and KUMA environment variables as above. Set `KUMA_CASE_FILE`
+to the saved `-case.json` filename in the mounted results directory.
+
+```bash
+export KUMA_CASE_FILE='run-id-case.json'
+docker run --rm -e GEMINI_API_KEY -e GEMINI_MODEL -e KUMA_API_KEY -e KUMA_CASE_FILE \
+  --mount "type=bind,source=$PWD/kuma-eval/results,target=/results" \
+  mealplanner-eval:retest python retest.py
+```
+
+The runner replays every saved input and writes a fresh Case copy and Judge report
+under a new Run ID. This uses official Judge credits.
+
 ## Project layout
 
 ```

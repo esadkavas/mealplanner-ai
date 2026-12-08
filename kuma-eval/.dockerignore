@@ -1,6 +1,7 @@
 *
 !Dockerfile
 !evaluate.py
+!retest.py
 !preflight.py
 !java_session.py
 !local_model.py

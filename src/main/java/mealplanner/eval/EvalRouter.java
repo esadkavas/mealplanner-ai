@@ -54,6 +54,11 @@ final class EvalRouter {
             "Find my bus timetable." -> {"operation":"unsupported","parameters":{"message":"I do not have access to transit schedules."}}
             """;
 
+    static final String CREATE_PLAN = "create_plan";
+    private static final List<String> OTHER_OPERATIONS = List.of("recommend", "revise_plan", "substitute",
+            "show_preferences", "update_preferences", "show_pantry", "update_pantry", "list_recipes",
+            "search_recipes", "show_plan", "shopping_list", "confirm_pending", "discard_pending",
+            "clarify", "unsupported");
     private static final JsonNode SCHEMA = schema();
     private final LLMClient model;
 
@@ -62,8 +67,20 @@ final class EvalRouter {
     }
 
     JsonNode route(ObjectNode context, Instant deadline) throws LLMException {
-        return model.finish(new AgentContext(TaskType.EVAL_ROUTE, INSTRUCTIONS, context.toString(),
+        return route(context, deadline, INSTRUCTIONS);
+    }
+
+    JsonNode repair(ObjectNode context, Instant deadline, String rule) throws LLMException {
+        return route(context, deadline, INSTRUCTIONS + "\nCorrect the routing reply. " + rule);
+    }
+
+    private JsonNode route(ObjectNode context, Instant deadline, String instructions) throws LLMException {
+        return model.finish(new AgentContext(TaskType.EVAL_ROUTE, instructions, context.toString(),
                 List.of(), InputDeadline.cap(deadline)), SCHEMA).json();
+    }
+
+    static boolean supports(String operation) {
+        return CREATE_PLAN.equals(operation) || OTHER_OPERATIONS.contains(operation);
     }
 
     private static JsonNode schema() {
@@ -71,7 +88,7 @@ final class EvalRouter {
         ArrayNode alternatives = schema.putArray("anyOf");
 
         ObjectNode plan = alternatives.addObject();
-        ObjectNode parameters = envelope(plan, List.of("create_plan"));
+        ObjectNode parameters = envelope(plan, List.of(CREATE_PLAN));
         ObjectNode fields = parameters.putObject("properties");
         parameters.putArray("required").add("days").add("slots").add("servings").add("noRepeat");
         parameters.putArray("propertyOrdering").add("days").add("slots").add("servings").add("noRepeat")
@@ -87,10 +104,7 @@ final class EvalRouter {
                 .put("description", "ISO date only when the user explicitly names a start date or day; otherwise omit.");
         fields.putObject("wishes").put("type", "string");
 
-        ObjectNode other = envelope(alternatives.addObject(), List.of("recommend", "revise_plan", "substitute",
-                "show_preferences", "update_preferences", "show_pantry", "update_pantry", "list_recipes",
-                "search_recipes", "show_plan", "shopping_list", "confirm_pending", "discard_pending",
-                "clarify", "unsupported")).putObject("properties");
+        ObjectNode other = envelope(alternatives.addObject(), OTHER_OPERATIONS).putObject("properties");
         for (String field : List.of("request", "planId", "recipeId", "ingredientId", "diet", "action",
                 "quantity", "text", "message")) {
             other.putObject(field).put("type", "string");

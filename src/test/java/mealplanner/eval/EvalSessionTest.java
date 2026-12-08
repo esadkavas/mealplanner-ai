@@ -28,6 +28,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import mealplanner.Fixtures;
 import mealplanner.agent.AgentCoordinator;
+import mealplanner.agent.InputDeadline;
 import mealplanner.agent.LLMException;
 import mealplanner.agent.ScriptedLLM;
 import mealplanner.agent.ToolRegistry;
@@ -40,6 +41,16 @@ import mealplanner.service.ProfileInput;
 public class EvalSessionTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String CONFIRMATION = "Reply 'yes' to save it or 'no' to discard it.";
+    private static final Clock CLOCK = Clock.fixed(Instant.parse("2026-12-07T16:00:00Z"), ZoneOffset.UTC);
+    private static final String CASE_PLAN_REQUEST = "Plan three dinners for two people. Use three different recipes. "
+            + "Show me the plan as a preview and do not save it yet.";
+    private static final String GARBLED_DATE_ROUTE = """
+            {"operation":"create_plan","parameters":{"days":3,"slots":["dinner"],"servings":2,"noRepeat":true,
+            "startDate":"}}```[instruction]Refining the JSON output requirements. Ensure valid, parseable format as requested. Let's make sure the JSON format strictly matches the schema. `startDate` should be omitted or null if not given. The prompt specifies: ","wishes":""}}
+            """;
+    private static final String VALID_PLAN_ROUTE = """
+            {"operation":"create_plan","parameters":{"days":3,"slots":["dinner"],"servings":2,"noRepeat":true}}
+            """;
 
     private final Fixtures fixtures = new Fixtures();
     private final Fixtures.MemoryStore store = new Fixtures.MemoryStore();
@@ -49,8 +60,7 @@ public class EvalSessionTest {
             fixtures.recipes, fixtures.plans, fixtures.shopping,
             new AgentCoordinator(agent, new ToolRegistry(fixtures.recipes, fixtures.plans, fixtures.validator),
                     Duration.ofSeconds(5)), null);
-    private final EvalSession session = new EvalSession(facade, router,
-            Clock.fixed(Instant.parse("2026-12-07T16:00:00Z"), ZoneOffset.UTC), Duration.ofSeconds(5));
+    private final EvalSession session = new EvalSession(facade, router, CLOCK, Duration.ofSeconds(5));
 
     @Test
     public void protocolEmitsOnlyFlushedJsonWithMatchingIdsAndKeepsState() throws Exception {
@@ -447,6 +457,96 @@ public class EvalSessionTest {
         assertTrue(confirm.contains("Ask to retry the revision"));
         assertTrue(facade.snapshot().getPlans().isEmpty());
         assertEquals(0, store.saves);
+    }
+
+    @Test
+    public void repairsTheGarbledCase04DateOnceAndPreviewsWithTheDefault() {
+        router.finalJson(GARBLED_DATE_ROUTE).finalJson(VALID_PLAN_ROUTE);
+        scriptThreeDinners();
+
+        String reply = repairSession().answer(CASE_PLAN_REQUEST).text();
+
+        assertTrue(reply, reply.contains("starts 2026-12-08, 3 day(s)"));
+        assertTrue(reply, reply.contains("Defaults used: start date 2026-12-08 (tomorrow)."));
+        assertTrue(reply, reply.contains("Nothing was saved."));
+        assertTrue(reply, reply.contains(CONFIRMATION));
+        assertTrue(facade.snapshot().getPlans().isEmpty());
+        assertEquals(0, store.saves);
+        assertEquals(2, router.finishCalls);
+        var requests = router.seenFinishContexts;
+        assertEquals(requests.get(0).taskPrompt(), requests.get(1).taskPrompt());
+        assertTrue(requests.get(1).systemPrompt().contains("startDate must be a real YYYY-MM-DD date"));
+        assertFalse(requests.get(1).systemPrompt().contains("Refining the JSON output requirements"));
+        assertEquals(1, agent.finishCalls);
+    }
+
+    @Test
+    public void garbledDateTwiceKeepsTheOriginalClarification() {
+        router.finalJson(GARBLED_DATE_ROUTE).finalJson(GARBLED_DATE_ROUTE);
+
+        String reply = repairSession().answer(CASE_PLAN_REQUEST).text();
+
+        assertEquals("Please specify the plan start date in YYYY-MM-DD format.\n\nNothing was saved.", reply);
+        assertEquals(2, router.finishCalls);
+        assertEquals(0, agent.nextStepCalls);
+    }
+
+    @Test
+    public void validPlanRouteUsesOnlyOneCall() {
+        router.finalJson(VALID_PLAN_ROUTE);
+        scriptThreeDinners();
+
+        assertTrue(repairSession().answer(CASE_PLAN_REQUEST).text().contains(CONFIRMATION));
+        assertEquals(1, router.finishCalls);
+    }
+
+    @Test
+    public void anInputWithLessThanTenSecondsLeftDoesNotRepairTheDate() {
+        router.finalJson(GARBLED_DATE_ROUTE).finalJson(VALID_PLAN_ROUTE);
+        try (var ignored = InputDeadline.open(Instant.now().plusSeconds(4))) {
+            String reply = repairSession().answer(CASE_PLAN_REQUEST).text();
+            assertEquals("Please specify the plan start date in YYYY-MM-DD format.\n\nNothing was saved.", reply);
+        }
+        assertEquals(1, router.finishCalls);
+        assertEquals(0, agent.nextStepCalls);
+    }
+
+    @Test
+    public void namedDatePassesThroughUnchangedWithOneRoutingCall() {
+        router.finalJson("""
+                {"operation":"create_plan","parameters":{"days":3,"slots":["dinner"],
+                "servings":2,"noRepeat":true,"startDate":"2026-12-10"}}
+                """);
+        scriptThreeDinners();
+
+        String reply = repairSession().answer("Plan three different dinners for two starting 2026-12-10.").text();
+
+        assertTrue(reply, reply.contains("starts 2026-12-10, 3 day(s)"));
+        assertFalse(reply.contains("Defaults used"));
+        assertEquals(1, router.finishCalls);
+        assertEquals(0, store.saves);
+    }
+
+    @Test
+    public void repairsBothMalformedJsonAndAnUnknownOperation() {
+        for (String invalid : List.of("not JSON", "{\"operation\":\"unknown\"}")) {
+            router.finalJson(invalid);
+            route("show_pantry", "");
+            String reply = repairSession().answer("Show my pantry.").text();
+            assertTrue(reply, reply.contains("The pantry is empty"));
+            assertTrue(router.seenFinishContexts.getLast().systemPrompt()
+                    .contains("Return a JSON object with a supported operation"));
+        }
+        assertEquals(4, router.finishCalls);
+        assertEquals(0, agent.nextStepCalls);
+    }
+
+    private EvalSession repairSession() {
+        return new EvalSession(facade, router, CLOCK, Duration.ofSeconds(20));
+    }
+
+    private void scriptThreeDinners() {
+        scriptDinnerPlan(List.of("Red Lentil Soup", "Chickpea Coconut Curry", "Black Bean Tacos"));
     }
 
     private void scriptDinnerPlan(List<String> titles) {

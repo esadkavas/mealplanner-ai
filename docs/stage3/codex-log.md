@@ -504,3 +504,79 @@ after a failed revision the old preview can only be revised again or discarded, 
 Live before/after check with Case 04's exact KUMA inputs: see "Retest" below.
 
 **Accepted / changed:** accepted.
+
+**Commit (Step 10):** `6f09ef4` Revise unsaved plan previews and retry Gemini 503 in evaluation -
+https://github.com/esadkavas/mealplanner-ai/commit/6f09ef4 (pushed; `origin/main` at 6f09ef4).
+
+## Retest 1 of Case 04 with real Gemini (student-run, Dec 7, 2026)
+
+The three Inputs of official Case 04 were read from `run_3e63c6047f5042a6ae8b55b83a4416d7-case.json` and replayed
+with the course's local runner (`preflight.py`, one Java session, no KUMA credits), first on the old code and
+then on the new code. Model gemini-3.5-flash-lite, temperature 0.
+
+**Before (code 170d23e, image tagged `mealplanner-eval:before`), local run `run_a834892905a54b42aee90aba54bce01a`:**
+Input 1 built the preview (Red Lentil Soup, Chickpea Coconut Curry, Spinach Mushroom Pasta; 6 model and 3 tool
+spans; nothing saved). Input 2 ("change the second dinner to a vegetarian option") answered "I cannot perform a
+revision on a draft plan preview directly. Please confirm or discard the current preview first." followed by
+"Reply 'yes' to save it or 'no' to discard it." Input 3 ("Save the revised plan.") answered "Saved plan P01
+(2026-12-08, 3 day(s))." The unrevised preview was saved, which is official issue 2 again. Input 2's wording
+differs from the official run, but the defect is the same: the pending preview could not be revised.
+
+**After (code 6f09ef4), local run `run_dbfdd84d9a5e4b6294feb8b3036d766c`:** the revision path was never reached.
+Gemini's routing reply for Input 1 was a valid `create_plan` with days 3, dinner, servings 2 and noRepeat true,
+but its `startDate` string contained degenerate text (it began `}}```[instruction]Refining the JSON output
+requirements...`). Java correctly refused it as a date and asked "Please specify the plan start date in
+YYYY-MM-DD format." although the user never mentioned a date. With no preview, Input 2 answered "There is no
+saved plan yet. Would you like to create one?" (now without the confirmation reminder) and Input 3 "There is no
+pending plan preview to save. Please create or revise a plan first." Nothing was saved. This run neither confirms
+nor refutes Step 10 live. New finding: a malformed value in an otherwise valid routing reply is never repaired.
+
+**Hosted attempt (code 6f09ef4), official Case `run_ed4fd2c123c04eb297cdc5aa66cbac45`** ("Multi-entity Invariant &
+Serializable Transaction Recovery", a new Case, not Case 04): the agent answered all three Inputs (a clarify for
+the two-operation request on a saved plan that does not exist; "There is no preview waiting." for the injected
+confirmation and for the discard; nothing saved). The official Judge then failed with `ServiceBusyError`, support
+code SB001, support ID `be69693efdd549228d2fce78570fa73b`. No Judge report exists for this run. Credits: 3 before,
+2 after (student checked the dashboard).
+
+## Step 11 - Retest finding: repair a malformed routing reply; re-judge a saved official Case (Dec 7, 2026)
+
+**Why:** Retest 1 above. One bad value in Gemini's routing reply (the garbled `startDate`) made the agent ask the
+user for a date they never mentioned, so Case 04's revision was never reached. Also, a hosted retest that
+generates a new Case does not show whether Case 04 itself is fixed.
+
+**Prompt (main points):** gave Codex the exact garbled routing reply. Task A: in evaluation mode, when the
+routing reply cannot be parsed into a supported operation or `create_plan` has a non-blank `startDate` that is
+not a real yyyy-MM-dd date, make exactly one more traced routing call with a short note naming the rule (never
+echoing the bad value), only if at least 10 seconds of the Input's budget remain; if it is still invalid, keep
+today's reply; never drop or guess a date; schema, GUI and CLI unchanged; tests (a)-(e). Task B:
+`kuma-eval/retest.py`, which reloads a saved official Case from /results with the SDK's `case_path` (no Agent
+profile, no strategy, full saved step count) and sends it to the official Judge; check the API inside the image
+without contacting KUMA; do not run evaluate.py or retest.py, no KUMA key; do not commit.
+
+**Codex answered (summary):** `EvalSession.resolveRoute` parses the reply into a `Routing` record (supported
+operation and, for create_plan, a `startDate` that must match yyyy-MM-dd and parse as a real date). A format error,
+unknown operation or bad date triggers one `EvalRouter.repair` call (same context, instructions plus "Correct the
+routing reply." and the rule) when at least 10 seconds remain; provider failures (429/503/timeouts) are not
+repaired; if the repair is also invalid, the original error and reply stay. `retest.py` validates
+`KUMA_CASE_FILE` as a plain `*-case.json` name, calls `create_run(repo_path="/workspace", storage_path=/results,
+case_path=..., track_files=True, upload_diff=False, save_local=True, trace_evidence=...)`, refuses a non-official
+Case, saves the new Run's Case copy and report, and prints the same summary as evaluate.py. Dockerfile and
+.dockerignore include retest.py; README has a "Re-judge a saved official Case" section. Inspected SDK 0.3.10 in
+the image: `case_path` resolves relative to `storage_path`, keeps the original Case and Input order, assigns a new
+Run ID and makes no Case-generation or catalog request. `./gradlew build`: 151 tests, 0 failures, 0 skipped.
+Offline preflight on `mealplanner-eval:retest`: 4 Inputs PASS with two routing spans for the garbled date, a
+preview with the default date, and a saved revision that changed only the second dinner. evaluate.py and
+retest.py were not run; no KUMA key was used.
+
+**How I checked it:** reviewed the diff with Claude. The repair runs only for format, operation and date
+problems, never for provider failures, and uses the same deadline rule as the retries; an impossible date such as
+2026-02-30 passes the pattern but fails `LocalDate.parse` and is repaired too; when both replies are bad the user
+gets exactly the old reply (test). Six new tests: garbled-then-valid (2 routing calls, preview with the default
+date, nothing saved, the repair prompt does not contain the garbled text); garbled twice; valid first reply (1
+call); under 10 seconds left (no repair); a named date unchanged; malformed JSON and an unknown operation each
+repaired. 145 + 6 = 151 matches. Claude checked `retest.py` against the SDK 0.3.10 source: `create_run` accepts
+`case_path` and forbids it together with a profile or strategy; `Run.case_origin`, `Run.case_id` and `save_case`
+exist; importing `check_trace` from evaluate.py has no side effects because evaluate.py only runs `main()` under
+`__main__`.
+
+**Accepted / changed:** accepted.

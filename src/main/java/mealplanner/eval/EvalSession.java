@@ -42,6 +42,8 @@ import mealplanner.ui.TextFormat;
 final class EvalSession {
     // Leave time for local processing and the template's OTLP flush and shutdown.
     private static final Duration INPUT_MODEL_BUDGET = Duration.ofSeconds(85);
+    private static final Duration MIN_TIME_FOR_REPAIR = Duration.ofSeconds(10);
+    private static final Pattern PLAN_DATE = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}");
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String CAPABILITIES = "I can recommend recipes, create or revise meal plans, suggest ingredient "
             + "substitutions, view or update preferences and pantry, list or search recipes, and make a shopping list.";
@@ -118,7 +120,28 @@ final class EvalSession {
         if (message.isBlank() || message.length() > PlannerFacade.MAX_REQUEST_CHARS) {
             return Reply.ok("Please send a request of 1 to " + PlannerFacade.MAX_REQUEST_CHARS + " characters.");
         }
-        return dispatch(router.route(routingContext(state, message), routingDeadline), state);
+        return dispatch(resolveRoute(routingContext(state, message), routingDeadline), state);
+    }
+
+    private Routing resolveRoute(ObjectNode context, Instant deadline) throws LLMException {
+        try {
+            return Routing.parse(router.route(context, deadline));
+        } catch (LLMException | InvalidRoute | DateTimeParseException original) {
+            if (original instanceof LLMException providerFailure && providerFailure.kind() != LLMException.Kind.FORMAT) {
+                throw providerFailure;
+            }
+            if (Duration.between(Instant.now(), InputDeadline.cap(deadline)).compareTo(MIN_TIME_FOR_REPAIR) >= 0) {
+                String rule = original instanceof DateTimeParseException || "startDate".equals(original.getMessage())
+                        ? "startDate must be a real YYYY-MM-DD date if the user named a start date; otherwise omit it."
+                        : "Return a JSON object with a supported operation and a parameters object.";
+                try {
+                    return Routing.parse(router.repair(context, deadline, rule));
+                } catch (LLMException | InvalidRoute | DateTimeParseException ignored) {
+                    // Keep the original clarification or format error if the repair fails.
+                }
+            }
+            throw original;
+        }
     }
 
     private ObjectNode routingContext(AppState state, String message) {
@@ -155,18 +178,16 @@ final class EvalSession {
                 + " " + meal.getRecipeSnapshot().getTitle()));
     }
 
-    private Reply dispatch(JsonNode node, AppState state) {
-        Route envelope = new Route(node);
-        String operation = envelope.text("operation");
-        Route route = node.has("parameters") ? new Route(node.get("parameters")) : envelope;
-        return switch (operation) {
+    private Reply dispatch(Routing routing, AppState state) {
+        Route route = routing.parameters();
+        return switch (routing.operation()) {
             case "recommend" -> {
                 var result = facade.recommend(route.withWishes("request", true));
                 yield result.isSuccess()
                         ? Reply.ok(result.message() + "\n\n" + TextFormat.recommendations(result.data(), facade.catalogue()))
                         : resultReply(result);
             }
-            case "create_plan" -> createPlan(route.withoutNullPlanFields(), state);
+            case EvalRouter.CREATE_PLAN -> createPlan(route.withoutNullPlanFields(), state, routing.startDate());
             case "revise_plan" -> revisePlan(route, state);
             case "substitute" -> preview(facade.substitute(route.reference("recipeId", "R"), route.text("ingredientId"),
                     route.withWishes("request", true)), state);
@@ -247,10 +268,9 @@ final class EvalSession {
                 : "The plan is still an unsaved preview. Ask to revise it, or save it to use it as a saved plan.");
     }
 
-    private Reply createPlan(Route route, AppState state) {
+    private Reply createPlan(Route route, AppState state, LocalDate startDate) {
         List<String> defaults = new ArrayList<>();
-        String startDate = route.optionalText("startDate", "");
-        LocalDate start = startDate.isEmpty() ? LocalDate.now(clock).plusDays(1) : LocalDate.parse(startDate);
+        LocalDate start = startDate == null ? LocalDate.now(clock).plusDays(1) : startDate;
         int days = route.optionalInteger("days", 7);
         int servings = route.optionalInteger("servings", state.getProfile().householdServings());
         boolean noRepeat = route.optionalFlag("noRepeat", false);
@@ -267,7 +287,7 @@ final class EvalSession {
         if (!result.isSuccess()) {
             return reply;
         }
-        if (startDate.isEmpty()) {
+        if (startDate == null) {
             defaults.add("start date " + start + " (tomorrow)");
         }
         route.addDefault(defaults, "days", days + " days");
@@ -390,6 +410,28 @@ final class EvalSession {
     private static final class InvalidRoute extends RuntimeException {
         InvalidRoute(String field) {
             super(field);
+        }
+    }
+
+    private record Routing(String operation, Route parameters, LocalDate startDate) {
+        static Routing parse(JsonNode node) {
+            Route envelope = new Route(node);
+            String operation = envelope.text("operation");
+            Route parameters = node.has("parameters") ? new Route(node.get("parameters")) : envelope;
+            if (!EvalRouter.supports(operation)) {
+                throw new InvalidRoute("which MealPlanner operation you want");
+            }
+            LocalDate startDate = null;
+            if (EvalRouter.CREATE_PLAN.equals(operation)) {
+                String value = parameters.optionalText("startDate", "");
+                if (!value.isEmpty()) {
+                    if (!PLAN_DATE.matcher(value).matches()) {
+                        throw new DateTimeParseException("Invalid plan date format", value, 0);
+                    }
+                    startDate = LocalDate.parse(value);
+                }
+            }
+            return new Routing(operation, parameters, startDate);
         }
     }
 
