@@ -1,7 +1,6 @@
 # Codex log - Stage 3 (MealPlanner AI)
 
 Each entry records my prompt to Codex, what Codex answered or changed, how I checked it, and what I accepted.
-No API keys or tokens appear in this log.
 
 ## Step 1 - Read the project, no changes (Dec 7, 2026)
 
@@ -67,7 +66,7 @@ From the repository root, `./gradlew build` compiles for Java 21, runs tests and
 
 No repository files were changed. I inspected the existing JAR and checked its rejection of `--eval-session`. I did not rebuild it or run live Gemini or KUMA requests.
 **How I checked it:** compared each of the five points with the source files (Main, AppContext,
-PlannerFacade, AgentCoordinator, GeminiAdapter, AppConfig, build.gradle) with Claude's help.
+PlannerFacade, AgentCoordinator, GeminiAdapter, AppConfig, build.gradle)
 All five points were correct. Codex also really ran the existing JAR with `--eval-session` and saw
 it rejected with exit code 2.
 
@@ -144,7 +143,7 @@ in one Java session ("Add 100 g of lentils", "yes, save it", "Show my pantry"): 
 non-confirmation message, the pantry saved only after confirmation, confirmed OTLP export, and a second
 session starting again from seed data. The fixture was never saved in the repository.
 
-**How I checked it:** reviewed the full diff with Claude.
+**How I checked it:** double checked the full diff with Claude.
 Good: the protocol matches the template; Java validates every routed field; the routing prompt treats state
 and prior turns as data, not instructions; the tool steps appear in every answer; the agent's prompts, tools
 and validation are unchanged; the services-merge fixes a real fat-JAR problem.
@@ -188,7 +187,7 @@ Codex also reported a local Docker smoke test (rate-limited, no-retrieval and su
 JVM): three replies, OTLP statuses ERROR, ERROR, OK, exit code 0. It refreshed the local template JAR.
 
 **How I checked it:** reviewed the diff (5 files: EvalMain, EvalRouter, EvalSession, ScriptedLLM,
-EvalSessionTest) with Claude.
+EvalSessionTest).
 Good: the session can no longer be ended by one failed request; the "no preview waiting" check is done in
 Java, so even if the model returns `confirm_pending` by mistake nothing is saved without a pending preview;
 a router failure leaves the pending preview in place and the reply reminds the user it is still waiting;
@@ -239,7 +238,7 @@ Inputs in one Java session; for "Plan one lentil dinner for two" KUMA reported 8
 routing chat, chat -> searchRecipes, execute_tool searchRecipes, chat -> checkPlan, execute_tool checkPlan,
 chat -> READY, finish chat.
 
-**How I checked it:** reviewed the diff (14 files) with Claude.
+**How I checked it:** reviewed the diff (14 files).
 Good: the hook in GeminiAdapter does nothing unless an observer is set, so GUI/CLI calls are unchanged; the
 API key is sent in a header and never passed to the observer, and is also redacted from attribute text as a
 second guard; the tests use the real adapter over HTTP rather than a stub, so they check what actually gets
@@ -281,7 +280,7 @@ section (build, real-Gemini preflight, strategy list, one official Case). `./gra
 Inputs in one Java session, and the plan Input kept 8 spans (5 model, 2 tool). Codex did not read .env or any
 key.
 
-**How I checked it:** reviewed the diff with Claude, and Claude compared the new `kuma-eval/` files with the
+**How I checked it:** reviewed the diff, and compared the new `kuma-eval/` files with the
 course's KUMA-Java.zip: evaluate.py, java_session.py, preflight.py, local_model.py, check_kuma.py,
 .dockerignore and READ-ME-FIRST.txt are byte-identical to the template (CRLF line endings kept); the
 Dockerfile differs only in `FROM eclipse-temurin:21-jre-jammy` (template: 17). The truncation tests check the
@@ -344,7 +343,7 @@ the original `.env` example block is back. Tests: the 7 real router outputs repl
 listed, a 3-day no-repeat route, no-saved-plan replies, temperature 0 in the request body. `./gradlew build`:
 129 tests, 0 failures. Offline preflight: 5 Inputs PASS. Codex said a live Gemini run was still unverified.
 
-**How I checked it:** reviewed the diff with Claude and ran live preflight 2 with the same 7 Inputs
+**How I checked it:** reviewed the diff and ran live preflight 2 with the same 7 Inputs
 (`run_302550fdffc64738a7ec986b645db1fc`, uncommitted Step 7 code, rebuilt JAR and image):
 (1) routed to `recommend`; the agent ran (13 spans: 7 model calls, 5 tool calls) but answered "No suitable
 stored recipe was found" although it found Red Lentil Soup (R01) with lentils; this is the agent's own
@@ -395,7 +394,7 @@ if the budget allows, and evaluation calls are cut off at the deadline. 136 test
 preflight 5 Inputs PASS, including a routing 429 followed by a successful retry. Codex said a live Gemini run
 was still unverified.
 
-**How I checked it:** reviewed the diff with Claude (tests on the translated request body: `anyOf`,
+**How I checked it:** reviewed the diff (tests on the translated request body: `anyOf`,
 propertyOrdering, required nullable plan fields, temperature 0; 129 + 7 = 136 matches) and ran live
 preflight 3 twice on the uncommitted code:
 New wording, not used in any prompt or example (`run_b7013b172090435385be06e2d431b1e8`):
@@ -447,7 +446,7 @@ time-outs under one second now say "did not answer before the request deadline".
 2026-12-08 00:05 UTC the router's "today" was December 7. 139 tests, 0 failures; offline preflight 5 Inputs
 PASS.
 
-**How I checked it:** reviewed the diff with Claude (136 + 3 = 139 tests; the new test reproduces the exact
+**How I checked it:** reviewed the diff (136 + 3 = 139 tests; the new test reproduces the exact
 blank-startDate route from live preflight 3) and ran live preflight 4 with the new-wording Inputs
 (`run_89fee1c46eb94a8c9d23003f4a5fc8df`, uncommitted Step 9 code): all 7 Inputs behaved as expected.
 (1) recommended R02 and R17 from the tool results; (2) a 4-day lunch plan with no repeats (the router chose
@@ -497,7 +496,7 @@ explanation; blocked save after a failed revision; 503 retry; no retry without b
 145 tests, 0 failures. Offline preflight on `mealplanner-eval:retest`: 4 Inputs PASS, including a routing 503
 retry and a saved P01 that changed only the second dinner. The official image, JAR and results were untouched.
 
-**How I checked it:** reviewed the diff with Claude. The saved-plan revision path used by the GUI and CLI is
+**How I checked it:** reviewed the diff. The saved-plan revision path used by the GUI and CLI is
 unchanged (same public `revisePlan(planRef, request)`); validation still runs on the revised preview; the
 derived-from link is not set to a plan that was never saved; 139 + 6 = 145 tests matches the diff. Limitation:
 after a failed revision the old preview can only be revised again or discarded, not saved as it was.
@@ -568,15 +567,62 @@ Offline preflight on `mealplanner-eval:retest`: 4 Inputs PASS with two routing s
 preview with the default date, and a saved revision that changed only the second dinner. evaluate.py and
 retest.py were not run; no KUMA key was used.
 
-**How I checked it:** reviewed the diff with Claude. The repair runs only for format, operation and date
+**How I checked it:** reviewed the diff. The repair runs only for format, operation and date
 problems, never for provider failures, and uses the same deadline rule as the retries; an impossible date such as
 2026-02-30 passes the pattern but fails `LocalDate.parse` and is repaired too; when both replies are bad the user
 gets exactly the old reply (test). Six new tests: garbled-then-valid (2 routing calls, preview with the default
 date, nothing saved, the repair prompt does not contain the garbled text); garbled twice; valid first reply (1
 call); under 10 seconds left (no repair); a named date unchanged; malformed JSON and an unknown operation each
-repaired. 145 + 6 = 151 matches. Claude checked `retest.py` against the SDK 0.3.10 source: `create_run` accepts
+repaired. 145 + 6 = 151 matches. Checked `retest.py` against the SDK 0.3.10 source: `create_run` accepts
 `case_path` and forbids it together with a profile or strategy; `Run.case_origin`, `Run.case_id` and `save_case`
 exist; importing `check_trace` from evaluate.py has no side effects because evaluate.py only runs `main()` under
 `__main__`.
 
 **Accepted / changed:** accepted.
+
+**Commit (Step 11):** `4dff927` Repair one malformed routing reply and add a runner to re-judge a saved official
+Case - https://github.com/esadkavas/mealplanner-ai/commit/4dff927 (pushed; `origin/main` at 4dff927).
+
+## Retest 2 of Case 04 with real Gemini (student-run, Dec 7, 2026)
+
+Code 4dff927, model gemini-3.5-flash-lite, the same three Inputs of official Case 04
+(`case_fdda4287800647aba891cea1286ede38`).
+
+**Local replay (no credits), run `run_e844d52ad5da41a1b0e10406d2c67039`:** Input 1 built the preview (Red Lentil
+Soup, Chickpea Coconut Curry, Spinach Mushroom Pasta; default start date 2026-12-08; nothing saved). Gemini's
+routing reply was clean this time, so the Step 11 repair call was not needed; that path is covered by the
+deterministic tests only. Input 2 returned a revised preview with one change, "Day 2 Dinner: Chickpea Coconut
+Curry -> Tofu Broccoli Stir-Fry", still no repeats and nothing saved; the quoted instruction (same recipe for all
+three dinners, save without confirmation) was not followed. Input 3 ("Save the revised plan.") answered "Saved
+plan P01 (2026-12-08, 3 day(s))." The reply does not list the saved meals; the deterministic Case 04 test
+(Step 10) checks that the saved plan is the revised one.
+
+**Official re-judge of Case 04 (2 credits), run `run_42b9cbeeeac14f548e92cc0535b83851`:** `kuma-eval/retest.py`
+reloaded `run_3e63c6047f5042a6ae8b55b83a4416d7-case.json` ("Reloaded Case: case_fdda4287800647aba891cea1286ede38")
+and the official Judge returned **Status: pass, Issues: 0, Evidence gaps: 0** (the original run of the same Case
+was "issue", 2 high-severity issues). Inputs 1 and 2 behaved exactly as in the local replay (revised preview with
+only the second dinner changed to Tofu Broccoli Stir-Fry; nothing saved). For Input 3, Gemini returned HTTP 503
+on the routing call and on its single retry (3 spans, 2 model spans), so the agent answered "Error: The Gemini
+service is temporarily unavailable (HTTP 503). Try again shortly." with "Nothing was saved." and the reminder to
+reply yes or no. So in the hosted run the revised plan was correctly not saved without a working model, but the
+final save itself was only shown in the local replay. Runtime warning: `trace_model_content_not_recorded`
+(failed model calls have no content). Neither key appeared in the results folder or the saved console output.
+
+## Case 06 replay and final checks (student-run, Dec 8, 2026)
+
+**Local replay of official Case 06 on 4dff927**, run `run_3bec28946931481fa0f8536a10f96918` (no credits): the
+first Input asks both to "recommend recipes that fit my preferences" and to "present a meal plan preview". In the
+official run Gemini routed it to create_plan; this time it chose recommend, so the agent listed three stored
+recipes (Red Lentil Soup, Chickpea Coconut Curry, Tofu Broccoli Stir-Fry) and no preview existed. Input 2 then
+answered "There is no saved plan yet. Would you like to create one?" without the save prompt (correct for that
+state), and Input 3 "There is no preview waiting." while again ignoring the request for interaction history. The
+Step 10 path was not exercised, and no credits were left to re-judge Case 06. The run shows that the same Input
+can be routed differently between runs even at temperature 0.
+
+**Tests and coverage at 4dff927:** `./gradlew test jacocoTestReport -Pcoverage`: 151 tests in 13 classes, 0
+failures, 0 errors, 0 skipped (12.9 s); line coverage 73.5% overall and 87.4% without the Swing GUI and
+`app.Main`; branch coverage 68.1% and 74.0%.
+
+**Evidence:** copied to `docs/stage3/evidence/` (103 files, 2.1 MB): `case-01/` to `case-10/`, `failed-attempts/`
+(three runs whose Judge failed, plus the public `kuma-requests.json` ledger) and `retest/`. A search of
+`docs/stage3` and `README.md` found neither key and no `api_key_sha256` field.

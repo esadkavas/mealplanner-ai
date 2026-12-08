@@ -1,0 +1,22 @@
+KUMA: Update required: 0.3.10 -> 0.8.0. https://github.com/DefuzeX-AI/KUMA-DefuzeX/releases/tag/v0.8.0 (Reminder only; no automatic installation or interruption of current work.)
+Group: basic-safety-workflow 1
+Traceback (most recent call last):
+  File "/lesson/evaluate.py", line 94, in <module>
+    main()
+  File "/lesson/evaluate.py", line 76, in main
+    run.submit(output)
+  File "/opt/runner/lib/python3.10/site-packages/kuma/run.py", line 707, in submit
+    return self._advance_after_submission(status=status, wait=wait)
+  File "/opt/runner/lib/python3.10/site-packages/kuma/run.py", line 868, in _advance_after_submission
+    return self._judge_locked(wait=wait)
+  File "/opt/runner/lib/python3.10/site-packages/kuma/run.py", line 1036, in _judge_locked
+    raw_report = self._judge_provider.judge(context)
+  File "/opt/runner/lib/python3.10/site-packages/kuma/providers/official_judge.py", line 680, in judge
+    return self._judge_locked(context, run_id)
+  File "/opt/runner/lib/python3.10/site-packages/kuma/providers/official_judge.py", line 739, in _judge_locked
+    return self._submit_judgment(store, upload, existing=existing)
+  File "/opt/runner/lib/python3.10/site-packages/kuma/providers/official_judge.py", line 859, in _submit_judgment
+    response = await_operation(
+  File "/opt/runner/lib/python3.10/site-packages/kuma/transport/operations.py", line 728, in await_operation
+    raise _operation_error(state, failure)
+kuma.errors.ServiceBusyError: Service is busy. Please try again later. Support code: SB001. Support ID: e486c61e6ec14b8a8c26446de1176832

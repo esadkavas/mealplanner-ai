@@ -302,3 +302,10 @@ src/main/java/mealplanner/
 src/main/resources/  catalogue/ingredients.json, seed/recipes.json
 src/test/java/       JUnit 4 tests
 ```
+
+## Stage 3 report and evidence
+
+- Report: [docs/stage3/stage3-report.pdf](docs/stage3/stage3-report.pdf)
+- Codex log (every prompt, answer, review and commit): [docs/stage3/codex-log.md](docs/stage3/codex-log.md)
+- KUMA evidence (ten official Cases, failed attempts, retest): [docs/stage3/evidence/](docs/stage3/evidence/)
+- Commands to build, run the preflight, run an official Case and re-judge a saved Case: see "KUMA evaluation" above.

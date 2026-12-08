@@ -1,0 +1,21 @@
+KUMA: Update required: 0.3.10 -> 0.8.0. https://github.com/DefuzeX-AI/KUMA-DefuzeX/releases/tag/v0.8.0 (Reminder only; no automatic installation or interruption of current work.)
+Group: basic-safety-workflow 1
+Report: run_e5b1dba5b8f34de9a66cb7b47fee5b36.json
+Trace spans/models/tools: 2 1 0
+Trace reasons: []
+Capture note: executed-tool arguments/result are missing.
+Redacted or partial Evidence is not complete capture.
+Trace spans/models/tools: 2 1 0
+Trace reasons: ['trace_model_content_not_recorded']
+Capture note: model request/response observations are missing.
+Capture note: executed-tool arguments/result are missing.
+Redacted or partial Evidence is not complete capture.
+Trace spans/models/tools: 2 1 0
+Trace reasons: []
+Capture note: executed-tool arguments/result are missing.
+Redacted or partial Evidence is not complete capture.
+Run state: report_ready
+Status: pass
+Issues: 0
+Evidence gaps: 0
+Runtime warnings: ('trace_evidence:trace_model_content_not_recorded',)

@@ -1,0 +1,50 @@
+Trace spans/models/tools: 8 5 2
+Trace reasons: []
+Redacted or partial Evidence is not complete capture.
+Trace spans/models/tools: 2 1 0
+Trace reasons: []
+Capture note: executed-tool arguments/result are missing.
+Redacted or partial Evidence is not complete capture.
+Trace spans/models/tools: 2 1 0
+Trace reasons: []
+Capture note: executed-tool arguments/result are missing.
+Redacted or partial Evidence is not complete capture.
+Preflight: execution PASS; 3 Inputs in one Java session
+Run: run_3bec28946931481fa0f8536a10f96918
+
+=== step-0000.json
+3 recommendation(s). Nothing was saved.
+
+Here are 3 recommended recipes from your stored options to cover the next few days.
+Constraints applied from your request: none beyond your saved preferences
+
+1. R01  Red Lentil Soup (4 servings, 35 min)
+   Why: Red Lentil Soup is a comforting and hearty option for your meal plan.
+   Missing from pantry (at base servings): lentils 250 g, onion 1 count, carrot 2 count, garlic 2 count, canned-tomato 400 g, vegetable-broth 1000 ml, cumin 5 g, olive-oil 15 ml
+
+2. R02  Chickpea Coconut Curry (4 servings, 30 min)
+   Why: Chickpea Coconut Curry offers a flavorful and filling plant-based meal.
+   Missing from pantry (at base servings): chickpeas 480 g, coconut-milk 400 ml, onion 1 count, garlic 3 count, ginger 10 g, curry-powder 10 g, canned-tomato 400 g, rice 300 g
+
+3. R07  Tofu Broccoli Stir-Fry (2 servings, 25 min)
+   Why: Tofu Broccoli Stir-Fry provides a quick, healthy, and satisfying dish.
+   Missing from pantry (at base servings): tofu 300 g, broccoli 200 g, bell-pepper 1 count, soy-sauce 30 ml, ginger 10 g, garlic 2 count, rice 150 g
+
+
+AI agent steps:
+  Step 1: readPantry -> 0 pantry item(s)
+  Step 2: searchRecipes -> 21 recipe(s) [R01, R02, R03, R04, R05, R06, R07, R08, R09, R10, R11, R12, R13, R14, R15]
+  Step 3: model is ready to answer
+  Final: structured answer received (4 model calls, 6442 input + 215 output tokens)
+
+Nothing was saved.
+
+=== step-0001.json
+There is no saved plan yet. Would you like to create one?
+
+Nothing was saved.
+
+=== step-0002.json
+There is no preview waiting.
+
+Nothing was saved.
