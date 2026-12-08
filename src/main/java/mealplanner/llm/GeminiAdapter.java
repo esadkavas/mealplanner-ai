@@ -136,6 +136,9 @@ public class GeminiAdapter implements LLMClient {
                 ? context.taskPrompt() : finishPrompt(context)));
         ObjectNode generation = body.putObject("generationConfig");
         generation.put("responseMimeType", "application/json");
+        if (context.taskType() == TaskType.EVAL_ROUTE) {
+            generation.put("temperature", 0);
+        }
         generation.set("responseSchema", toGeminiSchema(schema));
 
         JsonNode response = post(body, context);

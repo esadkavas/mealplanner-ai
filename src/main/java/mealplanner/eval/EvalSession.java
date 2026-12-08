@@ -40,6 +40,9 @@ final class EvalSession {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String CAPABILITIES = "I can recommend recipes, create or revise meal plans, suggest ingredient "
             + "substitutions, view or update preferences and pantry, list or search recipes, and make a shopping list.";
+    private static final String NO_SAVED_PLAN = "There is no saved plan yet. Would you like to create one?";
+    private static final Pattern MISSING_PLAN = Pattern.compile("\\bno (?:active )?saved plans?\\b");
+    private static final Pattern ASK_WHICH_PLAN = Pattern.compile("\\bwhich (?:saved )?plan\\b");
     private static final String CONFIRMATION = "Reply 'yes' to save it or 'no' to discard it.";
     private static final Pattern CONFIRM = Pattern.compile("(?:yes(?: please| save(?: it)?)?|save it|confirm)");
     private static final Pattern DECLINE = Pattern.compile("(?:no(?: thanks| discard(?: it)?)?|discard it|cancel)");
@@ -142,89 +145,93 @@ final class EvalSession {
         Route route = new Route(node);
         return switch (route.text("operation")) {
             case "recommend" -> {
-                route.fields("request");
-                var result = facade.recommend(route.text("request"));
+                var result = facade.recommend(route.withWishes("request", true));
                 yield result.isSuccess()
                         ? Reply.ok(result.message() + "\n\n" + TextFormat.recommendations(result.data(), facade.catalogue()))
                         : resultReply(result);
             }
-            case "create_plan" -> {
-                route.fields("startDate", "days", "slots", "servings", "noRepeat", "wishes");
-                yield preview(facade.createPlan(planRequest(route), route.optionalText("wishes", "")), state);
-            }
-            case "revise_plan" -> {
-                route.fields("planId", "request");
-                yield preview(facade.revisePlan(route.reference("planId", "P"), route.text("request")), state);
-            }
-            case "substitute" -> {
-                route.fields("recipeId", "ingredientId", "request");
-                yield preview(facade.substitute(route.reference("recipeId", "R"), route.text("ingredientId"),
-                        route.text("request")), state);
-            }
-            case "show_preferences" -> {
-                route.fields();
-                yield Reply.ok(TextFormat.profile(state.getProfile()));
-            }
+            case "create_plan" -> createPlan(route, state);
+            case "revise_plan" -> state.getPlans().isEmpty() ? Reply.ok(NO_SAVED_PLAN)
+                    : preview(facade.revisePlan(route.reference("planId", "P"), route.withWishes("request", true)), state);
+            case "substitute" -> preview(facade.substitute(route.reference("recipeId", "R"), route.text("ingredientId"),
+                    route.withWishes("request", true)), state);
+            case "show_preferences" -> Reply.ok(TextFormat.profile(state.getProfile()));
             case "update_preferences" -> Reply.ok(preferencesPreview(route, state.getProfile()));
-            case "show_pantry" -> {
-                route.fields();
-                yield Reply.ok(TextFormat.pantry(state.getPantry(), facade.catalogue()));
-            }
+            case "show_pantry" -> Reply.ok(TextFormat.pantry(state.getPantry(), facade.catalogue()));
             case "update_pantry" -> Reply.ok(pantryPreview(route));
-            case "list_recipes" -> {
-                route.fields();
-                yield Reply.ok(recipeList(state, List.copyOf(state.getRecipes().values())));
-            }
+            case "list_recipes" -> Reply.ok(recipeList(state, List.copyOf(state.getRecipes().values())));
             case "search_recipes" -> {
-                route.fields("text", "ingredientIds", "maxMinutes", "pantryOnly");
-                var result = facade.search(new SearchFilter(route.optionalText("text", ""),
+                var result = facade.search(new SearchFilter(route.withWishes("text", false),
                         route.strings("ingredientIds", List.of()), route.optionalInteger("maxMinutes", null),
                         route.optionalFlag("pantryOnly", false)));
                 yield result.isSuccess()
                         ? Reply.ok(result.message() + "\n" + recipeList(state, result.data())) : resultReply(result);
             }
-            case "show_plan" -> {
-                route.fields("planId");
-                yield Reply.ok(state.findPlan(route.reference("planId", "P")).map(plan -> TextFormat.plan(state, plan))
-                        .orElse("No saved plan matches that ID."));
-            }
+            case "show_plan" -> state.getPlans().isEmpty() ? Reply.ok(NO_SAVED_PLAN)
+                    : Reply.ok(state.findPlan(route.reference("planId", "P")).map(plan -> TextFormat.plan(state, plan))
+                            .orElse("No saved plan matches that ID."));
             case "shopping_list" -> {
-                route.fields("planId");
+                if (state.getPlans().isEmpty()) {
+                    yield Reply.ok(NO_SAVED_PLAN);
+                }
                 var result = facade.shopping(route.reference("planId", "P"));
                 yield result.isSuccess() ? Reply.ok(TextFormat.shopping(state, result.data())) : resultReply(result);
             }
-            case "confirm_pending", "discard_pending" -> {
-                route.fields();
-                yield resolvePending(route.text("operation").equals("confirm_pending"));
-            }
-            case "clarify" -> {
-                route.fields("message");
-                yield Reply.ok(route.text("message"));
-            }
-            case "unsupported" -> {
-                route.fields("message");
-                String reason = route.optionalText("message", "That request is outside MealPlanner's supported operations.");
-                yield Reply.ok(reason + "\n\n" + CAPABILITIES);
-            }
+            case "confirm_pending" -> resolvePending(true);
+            case "discard_pending" -> resolvePending(false);
+            case "clarify" -> clarify(route.text("message"), state);
+            case "unsupported" -> unsupported(route, state);
             default -> throw new InvalidRoute("which MealPlanner operation you want");
         };
     }
 
-    private static PlanRequest planRequest(Route route) {
+    private static Reply clarify(String message, AppState state) {
+        String reason = message.toLowerCase(Locale.ROOT);
+        if (state.getPlans().isEmpty()
+                && (MISSING_PLAN.matcher(reason).find() || ASK_WHICH_PLAN.matcher(reason).find())) {
+            return Reply.ok(NO_SAVED_PLAN);
+        }
+        return Reply.ok(message);
+    }
+
+    private static Reply unsupported(Route route, AppState state) {
+        String reason = route.optionalText("message", "That request is outside MealPlanner's supported operations.");
+        if (MISSING_PLAN.matcher(reason.toLowerCase(Locale.ROOT)).find()) {
+            return Reply.ok(state.getPlans().isEmpty() ? NO_SAVED_PLAN
+                    : "Which saved plan should I use?");
+        }
+        return Reply.ok(reason + "\n\n" + CAPABILITIES);
+    }
+
+    private Reply createPlan(Route route, AppState state) {
+        List<String> defaults = new ArrayList<>();
+        LocalDate start = route.node().has("startDate") ? LocalDate.parse(route.text("startDate")) : LocalDate.now(clock).plusDays(1);
+        int days = route.optionalInteger("days", 7);
+        int servings = route.optionalInteger("servings", state.getProfile().householdServings());
+        boolean noRepeat = route.optionalFlag("noRepeat", false);
         EnumSet<MealSlot> slots = EnumSet.noneOf(MealSlot.class);
-        for (String label : route.strings("slots", null)) {
+        for (String label : route.strings("slots", List.of("dinner"))) {
             MealSlot slot = MealSlot.parse(label);
             if (slot == null || !slots.add(slot)) {
                 throw new InvalidRoute("the distinct meal slots (breakfast, lunch or dinner)");
             }
         }
-        return new PlanRequest(LocalDate.parse(route.text("startDate")), route.integer("days"), slots,
-                route.integer("servings"), route.flag("noRepeat"));
+        var result = facade.createPlan(new PlanRequest(start, days, slots, servings, noRepeat),
+                route.optionalText("wishes", ""));
+        Reply reply = preview(result, state);
+        if (!result.isSuccess()) {
+            return reply;
+        }
+        route.addDefault(defaults, "startDate", "start date " + start + " (tomorrow)");
+        route.addDefault(defaults, "days", days + " days");
+        route.addDefault(defaults, "slots", "dinner");
+        route.addDefault(defaults, "servings", "household servings (" + servings + ")");
+        route.addDefault(defaults, "noRepeat", "repeats allowed");
+        return defaults.isEmpty() ? reply : Reply.ok(reply.text() + "\n\nDefaults used: " + String.join(", ", defaults) + ".");
     }
 
     private String preferencesPreview(Route route, PreferenceProfile profile) {
-        route.fields("diet", "excludedIds", "servings", "maxMinutes");
-        if (route.node().size() == 1) {
+        if (List.of("diet", "excludedIds", "servings", "maxMinutes").stream().noneMatch(route.node()::has)) {
             throw new InvalidRoute("which preference to change");
         }
         ProfileInput update = new ProfileInput(route.optionalText("diet", profile.diet().label()),
@@ -240,15 +247,11 @@ final class EvalSession {
     }
 
     private String pantryPreview(Route route) {
-        route.fields("action", "ingredientId", "quantity");
         String id = route.text("ingredientId").toLowerCase(Locale.ROOT);
         String action = route.text("action");
         PantryInput update = switch (action) {
             case "set" -> PantryInput.set(id, route.text("quantity"));
-            case "remove" -> {
-                route.fields("action", "ingredientId");
-                yield PantryInput.remove(id);
-            }
+            case "remove" -> PantryInput.remove(id);
             default -> throw new InvalidRoute("whether to set or remove the pantry entry");
         };
         var check = facade.validator().pantry(update);
@@ -338,13 +341,23 @@ final class EvalSession {
             }
         }
 
-        void fields(String... fields) {
-            List<String> allowed = List.of(fields);
-            node.fieldNames().forEachRemaining(name -> {
-                if (!name.equals("operation") && !allowed.contains(name)) {
-                    throw new InvalidRoute("the parameters for that operation");
-                }
-            });
+        void addDefault(List<String> defaults, String field, String description) {
+            if (!node.has(field)) {
+                defaults.add(description);
+            }
+        }
+
+        String withWishes(String field, boolean required) {
+            String text = required ? text(field) : optionalText(field, "");
+            JsonNode wishes = node.path("wishes");
+            if (wishes.isTextual() && !wishes.textValue().isBlank()) {
+                String constraint = wishes.textValue().strip();
+                text = text.isEmpty() ? constraint : text + " " + constraint;
+            }
+            if (text.length() > PlannerFacade.MAX_REQUEST_CHARS) {
+                throw new InvalidRoute(field);
+            }
+            return text;
         }
 
         String text(String field) {

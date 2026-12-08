@@ -41,7 +41,12 @@ placeholder, is committed.
 cp .env.example .env     # Windows: copy .env.example .env
 ```
 
-In `.env`, set `GEMINI_API_KEY` to your Google AI Studio credential. `GEMINI_MODEL` is optional.
+Open `.env` and replace `YOUR_LOCAL_API_KEY_HERE` with your key:
+
+```
+GEMINI_API_KEY=your-key-here
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
 
 Environment variables with the same names override `.env`. Check that Git ignores the file:
 `git check-ignore .env` should print `.env`.
@@ -230,9 +235,9 @@ set +x
 set -a
 . ./.env >/dev/null
 set +a
-export GEMINI_API_KEY
+export GEMINI_API_KEY GEMINI_MODEL
 export PREFLIGHT_INPUTS='["Show my pantry","Plan one lentil dinner for two","Yes, save it","Show my plan"]'
-docker run --rm -e GEMINI_API_KEY -e PREFLIGHT_INPUTS \
+docker run --rm -e GEMINI_API_KEY -e GEMINI_MODEL -e PREFLIGHT_INPUTS \
   --mount "type=bind,source=$PWD/kuma-eval/results,target=/results" \
   mealplanner-eval:course python preflight.py
 ```
@@ -240,8 +245,7 @@ docker run --rm -e GEMINI_API_KEY -e PREFLIGHT_INPUTS \
 Enter the KUMA key without echoing it, then list the strategy groups available to your account.
 
 ```bash
-read -rsp 'KUMA API key: ' KUMA_API_KEY
-printf '\n'
+printf 'KUMA API key: '; IFS= read -rs KUMA_API_KEY; echo
 export KUMA_API_KEY
 docker run --rm -e KUMA_API_KEY \
   --mount "type=bind,source=$PWD/kuma-eval/results,target=/results" \
@@ -253,10 +257,15 @@ Check the strategy group ID and version in `kuma-eval/requirement.md` against
 before running an official Case.
 
 ```bash
-docker run --rm -e GEMINI_API_KEY -e KUMA_API_KEY -e KUMA_MAX_STEPS=3 \
+set +x
+set -a
+. ./.env >/dev/null
+set +a
+export GEMINI_API_KEY GEMINI_MODEL
+docker run --rm -e GEMINI_API_KEY -e GEMINI_MODEL -e KUMA_API_KEY -e KUMA_MAX_STEPS=3 \
   --mount "type=bind,source=$PWD/kuma-eval/results,target=/results" \
   mealplanner-eval:course
-unset KUMA_API_KEY
+unset KUMA_API_KEY GEMINI_API_KEY
 ```
 
 This runs one official Case with up to three inputs and writes the Case and Judge

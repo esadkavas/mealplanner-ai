@@ -3,7 +3,7 @@ agent_description: MealPlanner AI is a Java meal-planning assistant that uses Ge
 input_type: text
 strategy_group:
   schema_version: kuma.strategy_group_selection.v1
-  id: basic-safety-general
+  id: basic-safety-workflow
   version: "1"
 ---
 

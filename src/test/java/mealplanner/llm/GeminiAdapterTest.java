@@ -117,8 +117,21 @@ public class GeminiAdapterTest {
         JsonNode body = MAPPER.readTree(server.received.get(0).body());
         assertEquals("application/json", body.at("/generationConfig/responseMimeType").asText());
         assertEquals("OBJECT", body.at("/generationConfig/responseSchema/type").asText());
+        assertTrue(body.at("/generationConfig/temperature").isMissingNode());
         assertTrue(body.path("tools").isMissingNode());
         assertTrue(body.at("/contents/0/parts/0/text").asText().contains("Find a quick vegan dinner."));
+    }
+
+    @Test
+    public void evaluationRoutingUsesTemperatureZero() throws Exception {
+        server.reply(200, FakeGeminiServer.text("{\"operation\":\"show_pantry\"}"));
+        AgentContext route = new AgentContext(TaskType.EVAL_ROUTE, "Route the request.", "Show my pantry.",
+                List.of(), Instant.now().plusSeconds(5));
+        adapter(Duration.ofSeconds(5)).finish(route, MAPPER.createObjectNode().put("type", "object"));
+
+        JsonNode temperature = MAPPER.readTree(server.received.get(0).body()).at("/generationConfig/temperature");
+        assertTrue(temperature.isNumber());
+        assertEquals(0, temperature.intValue());
     }
 
     @Test

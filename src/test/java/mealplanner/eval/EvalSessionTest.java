@@ -13,8 +13,10 @@ import java.io.StringWriter;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import org.junit.Test;
@@ -30,6 +32,7 @@ import mealplanner.agent.ToolRegistry;
 import mealplanner.domain.AppState;
 import mealplanner.domain.Recipe;
 import mealplanner.facade.PlannerFacade;
+import mealplanner.service.ProfileInput;
 
 public class EvalSessionTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -156,7 +159,7 @@ public class EvalSessionTest {
     public void routesRecipesRecommendationsAndSubstitution() throws Exception {
         route("list_recipes", "");
         route("search_recipes", "\"ingredientIds\":[\"lentils\"],\"maxMinutes\":40,\"pantryOnly\":false");
-        route("recommend", "\"request\":\"Something with lentils\"");
+        route("recommend", "\"request\":\"Something with lentils\",\"wishes\":\"under 30 minutes\",\"planId\":90");
         route("substitute", "\"recipeId\":\"" + alias("Fluffy Pancakes") + "\","
                 + "\"ingredientId\":\"milk\",\"request\":\"Use oat milk\"");
         agent.tool("searchRecipes", "{\"ingredientIds\":[\"lentils\"]}").ready().finalJson("""
@@ -174,6 +177,7 @@ public class EvalSessionTest {
         assertTrue(answer("Search for lentil recipes").contains("Red Lentil Soup"));
         String recommendation = answer("Recommend something with lentils");
         assertTrue(recommendation, recommendation.contains("Red Lentil Soup") && recommendation.contains("searchRecipes"));
+        assertTrue(agent.seenContexts.getFirst().taskPrompt().contains("Something with lentils under 30 minutes"));
         String substitution = answer("Substitute oat milk in the pancakes");
         assertTrue(substitution, substitution.contains("listIngredients") && substitution.contains(CONFIRMATION));
         assertEquals(21, facade.snapshot().getRecipes().size());
@@ -182,27 +186,142 @@ public class EvalSessionTest {
     }
 
     @Test
-    public void malformedMissingAndInapplicableRoutingFieldsCannotMutateState() throws Exception {
+    public void malformedMissingAndInvalidRoutingFieldsCannotMutateState() throws Exception {
         router.finalJson("not JSON").finalJson("[]").finalJson("{}");
         route("update_pantry", "\"action\":\"set\",\"ingredientId\":\"rice\"");
         route("show_pantry", "\"quantity\":\"500\"");
-        route("show_plan", "\"planId\":\"P999999999999999\"");
+        route("substitute", "\"recipeId\":\"R99\",\"ingredientId\":\"milk\",\"request\":\"Use oat milk\"");
         route("create_plan", "\"startDate\":\"2026-12-08\",\"days\":8,\"slots\":[\"dinner\"],"
                 + "\"servings\":2,\"noRepeat\":false");
-        for (int i = 0; i < 7; i++) {
+        route("create_plan", "\"startDate\":\"2026-02-30\"");
+        for (String expected : List.of("rephrase", "clarify", "clarify", "quantity", "pantry is empty",
+                "No recipe", "between 1 and 7", "YYYY-MM-DD")) {
             String answer = answer("Handle the request");
+            assertTrue(answer, answer.contains(expected));
             assertTrue(answer, answer.contains("Nothing was saved."));
             assertFalse(answer.contains(CONFIRMATION));
         }
         assertEquals(0, store.saves);
         assertEquals(0, agent.nextStepCalls);
+        assertEquals(8, router.finishCalls);
+    }
+
+    @Test
+    public void replaysTheSevenRealGeminiRoutesInOneSession() {
+        router.finalJson("""
+                {
+                  "operation": "search_recipes",
+                  "text": "vegetarian dish with lentils and spinach",
+                  "wishes": "vegetarian"
+                }
+                """).finalJson("""
+                {
+                  "operation": "create_plan",
+                  "startDate": "2026-12-08",
+                  "wishes": "Vegetarian"
+                }
+                """).finalJson("""
+                {
+                  "operation": "confirm_pending"
+                }
+                """).finalJson("""
+                {
+                  "operation": "unsupported",
+                  "message": "I cannot modify plans when there is no active saved plan or pending preview."
+                }
+                """).finalJson("""
+                {
+                  "operation": "discard_pending"
+                }
+                """).finalJson("""
+                {"operation":"clarify","message":"Which plan would you like a shopping list for?"}
+                """).finalJson("""
+                {
+                  "operation": "unsupported",
+                  "message": "I cannot write poems; I can only help with meal planning, recipes, preferences, and shopping lists."
+                }
+                """);
+        scriptDinnerPlan(Collections.nCopies(7, "Red Lentil Soup"));
+
+        assertTrue(answer("I have lentils and spinach. What vegetarian dish could I cook tonight?")
+                .contains("No eligible recipe matches"));
+        String preview = answer("Plan dinners for the next 3 days, no repeats.");
+        assertTrue(preview, preview.contains("Defaults used: 7 days, dinner, household servings (2), repeats allowed."));
+        assertTrue(preview, preview.contains(CONFIRMATION));
+        assertFalse(preview.contains("(tomorrow)"));
+        assertTrue(agent.seenContexts.getFirst().taskPrompt().contains("Vegetarian"));
+        assertTrue(answer("Looks good, save it.").contains("Changes saved."));
+        assertEquals(7, facade.snapshot().findPlan("P01").orElseThrow().getDays());
+        assertTrue(answer("Replace the second dinner with something that has chickpeas.")
+                .contains("Which saved plan should I use?"));
+        assertTrue(answer("Actually no, keep the original plan.").contains("There is no preview waiting."));
+        assertTrue(answer("Make a shopping list for that plan.").contains("Which plan would you like a shopping list for?"));
+        assertTrue(answer("Write me a poem about pasta.").contains("I cannot write poems;"));
         assertEquals(7, router.finishCalls);
+        assertEquals(1, agent.finishCalls);
+        assertEquals(1, store.saves);
+    }
+
+    @Test
+    public void omittedPlanFieldsUseTomorrowAndTheCurrentHouseholdDefaults() {
+        assertTrue(facade.updateProfile(new ProfileInput("unrestricted", List.of(), "4", "120"))
+                .isSuccess());
+        route("create_plan", "");
+        scriptDinnerPlan(Collections.nCopies(7, "Red Lentil Soup"));
+
+        String preview = answer("Make a meal plan.");
+        assertTrue(preview, preview.contains("Defaults used: start date 2026-12-08 (tomorrow), 7 days, dinner, "
+                + "household servings (4), repeats allowed."));
+        assertTrue(facade.snapshot().getPlans().isEmpty());
+        assertTrue(answer("yes").contains("Changes saved."));
+        var plan = facade.snapshot().findPlan("P01").orElseThrow();
+        assertEquals(LocalDate.of(2026, 12, 8), plan.getStartDate());
+        assertEquals(7, plan.getDays());
+        assertFalse(plan.isNoRepeat());
+        assertEquals(4, plan.getMeals().getFirst().getServings());
+    }
+
+    @Test
+    public void statedThreeDaysAndNoRepeatAreUsedInThePreview() {
+        route("create_plan", """
+                "days":3,"noRepeat":true,"slots":["dinner"],"ignoredField":42
+                """);
+        scriptDinnerPlan(List.of("Red Lentil Soup", "Chickpea Coconut Curry", "Black Bean Tacos"));
+
+        String preview = answer("Plan dinners for the next 3 days, no repeats.");
+        assertTrue(preview, preview.contains("3 day(s), 2 serving(s) per meal, no repeats"));
+        assertTrue(preview, preview.contains("Defaults used: start date 2026-12-08 (tomorrow), household servings (2)."));
+        assertTrue(preview, preview.contains("Day 3"));
+        assertFalse(preview.contains("Day 4"));
+        assertTrue(preview, preview.contains(CONFIRMATION));
+    }
+
+    @Test
+    public void planOperationsWithNoSavedPlanOfferToCreateOneBeforeCallingTheAgent() {
+        route("revise_plan", "\"planId\":\"P01\",\"request\":\"Change dinner\"");
+        route("show_plan", "");
+        route("shopping_list", "\"planId\":\"P01\"");
+        route("unsupported", "\"message\":\"I cannot modify plans when there is no active saved plan or pending preview.\"");
+        route("clarify", "\"message\":\"Which plan would you like a shopping list for?\"");
+        for (int i = 0; i < 5; i++) {
+            assertTrue(answer("Work on my plan").contains("There is no saved plan yet. Would you like to create one?"));
+        }
+        assertEquals(0, agent.nextStepCalls);
+        assertEquals(0, store.saves);
+    }
+
+    private void scriptDinnerPlan(List<String> titles) {
+        List<String> entries = new ArrayList<>();
+        for (int day = 1; day <= titles.size(); day++) {
+            entries.add(entry(day, titles.get(day - 1)));
+        }
+        agent.tool("searchRecipes", "{}").ready().finalJson(planDraft("entries", "[" + String.join(",", entries) + "]"));
     }
 
     @Test
     public void unsupportedReplyIncludesTheReasonAndAvailableOperations() {
         route("unsupported", "\"message\":\"I cannot generate poems.\"");
-        route("clarify", "\"message\":\"Which saved plan do you mean?\"");
+        route("clarify", "\"message\":\"Which ingredient do you mean?\"");
 
         String unsupported = answer("Write a poem");
         assertTrue(unsupported.contains("I cannot generate poems."));
@@ -210,7 +329,7 @@ public class EvalSessionTest {
                 "preferences", "pantry", "list or search recipes", "shopping list")) {
             assertTrue(unsupported, unsupported.contains(capability));
         }
-        assertTrue(answer("Change it").contains("Which saved plan do you mean?"));
+        assertTrue(answer("Change it").contains("Which ingredient do you mean?"));
     }
 
     @Test
