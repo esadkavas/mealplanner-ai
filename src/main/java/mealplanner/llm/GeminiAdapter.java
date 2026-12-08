@@ -9,10 +9,18 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -23,6 +31,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import mealplanner.agent.AgentContext;
 import mealplanner.agent.AgentDraft;
 import mealplanner.agent.AgentStep;
+import mealplanner.agent.InputDeadline;
 import mealplanner.agent.LLMClient;
 import mealplanner.agent.LLMException;
 import mealplanner.agent.TaskType;
@@ -56,6 +65,7 @@ public class GeminiAdapter implements LLMClient {
     static final Duration MAX_RATE_LIMIT_WAIT = Duration.ofSeconds(30);
     static final Duration DEFAULT_RATE_LIMIT_WAIT = Duration.ofSeconds(10);
     private static final Duration MIN_TIME_AFTER_WAIT = Duration.ofSeconds(5);
+    private static final Pattern RETRY_INFO_SECONDS = Pattern.compile("[0-9]+(?:[.][0-9]{1,9})?s");
 
     private final String apiKey;
     private final String modelId;
@@ -214,6 +224,11 @@ public class GeminiAdapter implements LLMClient {
         if (copy.has("items")) {
             copy.set("items", toGeminiSchema(copy.get("items")));
         }
+        if (copy.path("anyOf").isArray()) {
+            ArrayNode alternatives = MAPPER.createArrayNode();
+            copy.path("anyOf").forEach(alternative -> alternatives.add(toGeminiSchema(alternative)));
+            copy.set("anyOf", alternatives);
+        }
         if (copy.has("properties") && copy.get("properties").isObject()) {
             ObjectNode properties = MAPPER.createObjectNode();
             copy.get("properties").fields().forEachRemaining(e -> properties.set(e.getKey(), toGeminiSchema(e.getValue())));
@@ -299,12 +314,14 @@ public class GeminiAdapter implements LLMClient {
                     "AI features need a Gemini API key. Copy .env.example to .env and set GEMINI_API_KEY.");
         }
         HttpResponse<String> response = send(body, context);
-        if (response.statusCode() == 429 && context.taskType() != TaskType.EVAL_ROUTE) {
-            // Free-tier quotas are per minute. Wait once for the delay Google suggests (if it fits in
-            // the overall time limit) and retry the same request; otherwise report the rate limit.
-            Duration wait = retryDelay(response.body()).orElse(DEFAULT_RATE_LIMIT_WAIT);
-            if (wait.compareTo(MAX_RATE_LIMIT_WAIT) <= 0
-                    && context.remaining().compareTo(wait.plus(MIN_TIME_AFTER_WAIT)) > 0) {
+        if (response.statusCode() == 429) {
+            Optional<Duration> suggested = suggestedRetryDelay(response);
+            Duration wait = suggested.orElse(context.taskType() == TaskType.EVAL_ROUTE ? null : DEFAULT_RATE_LIMIT_WAIT);
+            boolean evaluation = InputDeadline.active() || context.taskType() == TaskType.EVAL_ROUTE;
+            // Evaluation retries can use any time left after the wait: send() caps the attempt.
+            Duration reserve = evaluation ? Duration.ZERO : MIN_TIME_AFTER_WAIT;
+            if (wait != null && (evaluation || wait.compareTo(MAX_RATE_LIMIT_WAIT) <= 0)
+                    && remaining(context).minus(reserve).compareTo(wait) > 0) {
                 sleep(wait);
                 response = send(body, context);
                 if (response.statusCode() == 429) {
@@ -331,7 +348,7 @@ public class GeminiAdapter implements LLMClient {
 
     private HttpResponse<String> send(ObjectNode body, AgentContext context) throws LLMException {
         Duration timeout = callTimeout;
-        Duration remaining = context.remaining();
+        Duration remaining = remaining(context);
         if (remaining.isNegative() || remaining.isZero()) {
             throw new LLMException(LLMException.Kind.TIMEOUT, "The AI request ran out of time.");
         }
@@ -350,7 +367,9 @@ public class GeminiAdapter implements LLMClient {
             observer.request(modelId, body.path("systemInstruction"), body.path("contents"));
         }
         try {
-            HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<String> response = InputDeadline.active() || context.taskType() == TaskType.EVAL_ROUTE
+                    ? sendWithinTimeout(request, timeout)
+                    : http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (observer != null && response.statusCode() / 100 != 2) {
                 observer.httpFailure();
             }
@@ -367,25 +386,76 @@ public class GeminiAdapter implements LLMClient {
         }
     }
 
+    private static Duration remaining(AgentContext context) {
+        return Duration.between(Instant.now(), InputDeadline.cap(context.deadline()));
+    }
+
+    private HttpResponse<String> sendWithinTimeout(HttpRequest request, Duration timeout)
+            throws IOException, InterruptedException {
+        // The future completes only after the entire response body is read.
+        var response = http.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        try {
+            return response.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException e) {
+            response.cancel(true);
+            throw new HttpTimeoutException("Gemini response deadline exceeded.");
+        } catch (InterruptedException e) {
+            response.cancel(true);
+            throw e;
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof IOException failure) {
+                throw failure;
+            }
+            throw new IOException("Gemini HTTP request failed.", e.getCause());
+        }
+    }
+
+    private static Optional<Duration> suggestedRetryDelay(HttpResponse<String> response) {
+        Optional<Duration> body = retryDelay(response.body());
+        Optional<Duration> header = response.headers().firstValue("Retry-After")
+                .flatMap(value -> retryAfter(value, Instant.now()));
+        if (body.isEmpty()) {
+            return header;
+        }
+        return header.isPresent() && header.get().compareTo(body.get()) > 0 ? header : body;
+    }
+
+    /** Reads the delta seconds or HTTP date allowed in Retry-After. */
+    static Optional<Duration> retryAfter(String header, Instant now) {
+        String value = header.strip();
+        try {
+            if (value.matches("[0-9]+")) {
+                return Optional.of(Duration.ofSeconds(Long.parseLong(value)));
+            }
+            Duration wait = Duration.between(now, ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
+            return Optional.of(wait.isNegative() ? Duration.ZERO : wait);
+        } catch (DateTimeParseException | NumberFormatException e) {
+            return Optional.empty();
+        }
+    }
+
     /** Reads google.rpc.RetryInfo.retryDelay (e.g. "23s" or "1.5s") from a 429 error body. */
     static Optional<Duration> retryDelay(String body) {
         try {
-            for (JsonNode detail : MAPPER.readTree(body).path("error").path("details")) {
+            JsonNode response = MAPPER.readTree(body);
+            if (response == null) {
+                return Optional.empty();
+            }
+            for (JsonNode detail : response.path("error").path("details")) {
                 String delay = detail.path("retryDelay").asText("");
-                if (delay.endsWith("s")) {
-                    double seconds = Double.parseDouble(delay.substring(0, delay.length() - 1));
-                    return Optional.of(Duration.ofMillis(Math.max(0, Math.round(seconds * 1000))));
+                if (RETRY_INFO_SECONDS.matcher(delay).matches()) {
+                    return Optional.of(Duration.parse("PT" + delay));
                 }
             }
-        } catch (JsonProcessingException | IllegalArgumentException | NullPointerException e) {
-            // no usable delay; the caller falls back to the default wait
+        } catch (JsonProcessingException | DateTimeParseException ignored) {
+            // No usable delay in the response body.
         }
         return Optional.empty();
     }
 
     private static void sleep(Duration wait) throws LLMException {
         try {
-            Thread.sleep(wait.toMillis());
+            Thread.sleep(wait);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new LLMException(LLMException.Kind.UNAVAILABLE, "The AI request was cancelled.", e);

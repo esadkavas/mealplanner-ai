@@ -14,7 +14,7 @@ import com.sun.net.httpserver.HttpServer;
 /** A local stand-in for the Gemini REST endpoint that replays scripted responses. */
 final class FakeGeminiServer implements AutoCloseable {
 
-    record Reply(int status, String body, long delayMillis) {
+    record Reply(int status, String body, long delayMillis, String retryAfter) {
     }
 
     record Received(String path, String query, String apiKeyHeader, String body) {
@@ -34,7 +34,7 @@ final class FakeGeminiServer implements AutoCloseable {
             }
             Reply reply;
             synchronized (replies) {
-                reply = replies.isEmpty() ? new Reply(500, "{}", 0) : replies.removeFirst();
+                reply = replies.isEmpty() ? new Reply(500, "{}", 0, null) : replies.removeFirst();
             }
             if (reply.delayMillis() > 0) {
                 try {
@@ -45,6 +45,9 @@ final class FakeGeminiServer implements AutoCloseable {
             }
             byte[] bytes = reply.body().getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
+            if (reply.retryAfter() != null) {
+                exchange.getResponseHeaders().add("Retry-After", reply.retryAfter());
+            }
             exchange.sendResponseHeaders(reply.status(), bytes.length);
             try (OutputStream out = exchange.getResponseBody()) {
                 out.write(bytes);
@@ -60,8 +63,16 @@ final class FakeGeminiServer implements AutoCloseable {
     }
 
     FakeGeminiServer reply(int status, String body, long delayMillis) {
+        return reply(new Reply(status, body, delayMillis, null));
+    }
+
+    FakeGeminiServer rateLimit(String body, String retryAfter) {
+        return reply(new Reply(429, body, 0, retryAfter));
+    }
+
+    private FakeGeminiServer reply(Reply response) {
         synchronized (replies) {
-            replies.addLast(new Reply(status, body, delayMillis));
+            replies.addLast(response);
         }
         return this;
     }

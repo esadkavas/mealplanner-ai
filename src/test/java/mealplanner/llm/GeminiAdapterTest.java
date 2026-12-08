@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import mealplanner.agent.AgentContext;
 import mealplanner.agent.AgentDraft;
 import mealplanner.agent.AgentStep;
+import mealplanner.agent.InputDeadline;
 import mealplanner.agent.LLMException;
 import mealplanner.agent.TaskType;
 import mealplanner.agent.ToolResult;
@@ -195,6 +196,70 @@ public class GeminiAdapterTest {
     }
 
     @Test
+    public void routingRetriesOnceAfterRetryInfo() throws Exception {
+        server.reply(429, rateLimited("0.25s"))
+                .reply(200, FakeGeminiServer.text("{\"operation\":\"show_pantry\"}"));
+        long started = System.nanoTime();
+        AgentDraft result = adapter(Duration.ofSeconds(2))
+                .finish(routingContext(), MAPPER.createObjectNode());
+        assertEquals("show_pantry", result.json().path("operation").asText());
+        assertEquals(2, server.received.size());
+        assertEquals(server.received.get(0).body(), server.received.get(1).body());
+        assertTrue(Duration.ofNanos(System.nanoTime() - started).toMillis() >= 230);
+    }
+
+    @Test
+    public void routingHonorsRetryAfterAndStopsAfterOneRetry() {
+        server.rateLimit("{}", "1").rateLimit("{}", "0")
+                .reply(200, FakeGeminiServer.text("{\"operation\":\"show_pantry\"}"));
+        long started = System.nanoTime();
+        LLMException failure = assertThrows(LLMException.class, () -> adapter(Duration.ofSeconds(2))
+                .finish(routingContext(), MAPPER.createObjectNode()));
+        assertEquals(LLMException.Kind.RATE_LIMITED, failure.kind());
+        assertEquals(2, server.received.size());
+        assertTrue(Duration.ofNanos(System.nanoTime() - started).toMillis() >= 950);
+    }
+
+    @Test
+    public void agentUsesRetryAfterWithinTheInputDeadline() throws Exception {
+        server.rateLimit(rateLimited("0s"), "1").reply(200, FakeGeminiServer.text("READY"));
+        long started = System.nanoTime();
+        try (var ignored = InputDeadline.open(Instant.now().plusSeconds(8))) {
+            assertTrue(adapter(Duration.ofSeconds(2)).nextStep(context()) instanceof AgentStep.FinalReady);
+        }
+        assertEquals(2, server.received.size());
+        assertTrue(Duration.ofNanos(System.nanoTime() - started).toMillis() >= 950);
+    }
+
+    @Test
+    public void routingAndAgentDoNotRetryPastTheSharedInputDeadline() {
+        server.rateLimit("{}", "30").reply(429, rateLimited("30s"));
+        GeminiAdapter client = adapter(Duration.ofSeconds(2));
+        AgentContext route = routingContext();
+        try (var ignored = InputDeadline.open(Instant.now().plusSeconds(10))) {
+            assertEquals(LLMException.Kind.RATE_LIMITED,
+                    assertThrows(LLMException.class, () -> client.finish(route, MAPPER.createObjectNode())).kind());
+            assertEquals(LLMException.Kind.RATE_LIMITED,
+                    assertThrows(LLMException.class, () -> client.nextStep(context())).kind());
+        }
+        assertEquals(2, server.received.size());
+    }
+
+    @Test
+    public void retryAfterParsesSecondsAndHttpDate() {
+        Instant now = Instant.parse("2026-12-07T12:00:00Z");
+        assertEquals(Duration.ofSeconds(7), GeminiAdapter.retryAfter("7", now).orElseThrow());
+        assertEquals(Duration.ofSeconds(9), GeminiAdapter.retryAfter("Mon, 7 Dec 2026 12:00:09 GMT", now).orElseThrow());
+        assertEquals(Duration.ZERO, GeminiAdapter.retryAfter("Mon, 7 Dec 2026 11:59:59 GMT", now).orElseThrow());
+        assertTrue(GeminiAdapter.retryAfter("-1", now).isEmpty());
+    }
+
+    private static AgentContext routingContext() {
+        return new AgentContext(TaskType.EVAL_ROUTE, "Route the request.", "Show my pantry.",
+                List.of(), Instant.now().plusSeconds(65));
+    }
+
+    @Test
     public void rateLimitTwiceOrTooLongDelayIsReported() {
         server.reply(429, rateLimited("1s")).reply(429, rateLimited("1s"));
         LLMException twice = assertThrows(LLMException.class, () -> adapter(Duration.ofSeconds(5)).nextStep(context()));
@@ -220,6 +285,16 @@ public class GeminiAdapterTest {
         server.reply(200, FakeGeminiServer.text("READY"), 2000);
         LLMException e = assertThrows(LLMException.class, () -> adapter(Duration.ofMillis(300)).nextStep(context()));
         assertEquals(LLMException.Kind.TIMEOUT, e.kind());
+    }
+
+    @Test
+    public void anEvaluationCallCannotSpendPastTheRemainingInputTime() {
+        server.reply(200, FakeGeminiServer.text("READY"), 2_000);
+        try (var ignored = InputDeadline.open(Instant.now().plusMillis(300))) {
+            LLMException failure = assertThrows(LLMException.class,
+                    () -> adapter(Duration.ofSeconds(5)).nextStep(context()));
+            assertEquals(LLMException.Kind.TIMEOUT, failure.kind());
+        }
     }
 
     @Test

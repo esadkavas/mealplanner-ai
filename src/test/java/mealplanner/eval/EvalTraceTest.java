@@ -8,6 +8,8 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.nio.charset.StandardCharsets;
 import java.util.Deque;
 import java.util.List;
@@ -207,6 +209,58 @@ public class EvalTraceTest {
         }
     }
 
+    @Test
+    public void routingRequestSendsOrderedTypedPlanSchemaAndUsesTomorrowForUnstatedDate() throws Exception {
+        try (GeminiFixture gemini = new GeminiFixture(); AppContext app = start(gemini)) {
+            gemini.text("""
+                    {"operation":"create_plan","parameters":{"days":3,"slots":["dinner"],"servings":null,"noRepeat":true}}
+                    """);
+            String alias = recipeAlias(app);
+            AppState state = app.facade().snapshot();
+            String curry = state.getRecipes().values().stream()
+                    .filter(recipe -> recipe.getTitle().equals("Chickpea Coconut Curry"))
+                    .map(recipe -> state.recipeAlias(recipe.getId())).findFirst().orElseThrow();
+            String tacos = state.getRecipes().values().stream()
+                    .filter(recipe -> recipe.getTitle().equals("Black Bean Tacos"))
+                    .map(recipe -> state.recipeAlias(recipe.getId())).findFirst().orElseThrow();
+            gemini.calls(call("searchRecipes", "{}"));
+            gemini.text("READY");
+            gemini.text("""
+                    {"status":"OK","message":"","explanation":"Three distinct dinners.","entries":[
+                    {"day":1,"slot":"DINNER","recipeId":"%s"},{"day":2,"slot":"DINNER","recipeId":"%s"},
+                    {"day":3,"slot":"DINNER","recipeId":"%s"}]}
+                    """.formatted(alias, curry, tacos));
+            Clock clock = Clock.fixed(Instant.parse("2026-12-07T12:00:00Z"), ZoneOffset.UTC);
+            EvalSession session = new EvalSession(app.facade(), app.model(), clock, Duration.ofSeconds(4));
+            String answer = session.answer("Plan dinners for the next 3 days, no repeats.").text();
+            assertTrue(answer, answer.contains("starts 2026-12-08, 3 day(s), 2 serving(s) per meal, no repeats"));
+            assertTrue(answer, answer.contains("Defaults used: start date 2026-12-08 (tomorrow), household servings (2)."));
+
+            JsonNode body = JSON.readTree(gemini.requests.getFirst());
+            JsonNode schema = body.at("/generationConfig/responseSchema");
+            JsonNode plan = schema.at("/anyOf/0");
+            JsonNode fields = plan.at("/properties/parameters/properties");
+            assertEquals("OBJECT", plan.path("type").asText());
+            assertEquals(JSON.readTree("[\"operation\",\"parameters\"]"), plan.path("propertyOrdering"));
+            assertEquals("create_plan", plan.at("/properties/operation/enum/0").asText());
+            assertEquals(JSON.readTree("[\"days\",\"slots\",\"servings\",\"noRepeat\"]"),
+                    plan.at("/properties/parameters/required"));
+            assertEquals("INTEGER", fields.at("/days/type").asText());
+            assertEquals("ARRAY", fields.at("/slots/type").asText());
+            assertEquals("STRING", fields.at("/slots/items/type").asText());
+            assertEquals("INTEGER", fields.at("/servings/type").asText());
+            assertEquals("BOOLEAN", fields.at("/noRepeat/type").asText());
+            for (String field : List.of("days", "slots", "servings", "noRepeat")) {
+                assertTrue(fields.path(field).path("nullable").asBoolean());
+            }
+            assertTrue(fields.path("startDate").path("description").asText().contains("otherwise omit"));
+            assertEquals(0, body.at("/generationConfig/temperature").intValue());
+            assertEquals("OBJECT", schema.at("/anyOf/1/properties/parameters/type").asText());
+            assertFalse(schema.at("/anyOf/1/properties/operation/enum").toString().contains("create_plan"));
+            assertTrue(JSON.readTree(gemini.requests.getLast()).at("/generationConfig/temperature").isMissingNode());
+        }
+    }
+
     private AppContext start(GeminiFixture gemini) throws Exception {
         TraceAttributes attributes = new TraceAttributes(KEY);
         AppConfig config = new AppConfig(KEY, MODEL, gemini.baseUrl(), Duration.ofSeconds(4),
@@ -277,6 +331,7 @@ public class EvalTraceTest {
     private static final class GeminiFixture implements AutoCloseable {
         private final HttpServer server;
         private final Deque<Response> replies = new ConcurrentLinkedDeque<>();
+        private final Deque<String> requests = new ConcurrentLinkedDeque<>();
 
         GeminiFixture() throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -306,7 +361,7 @@ public class EvalTraceTest {
 
         private void respond(HttpExchange exchange) throws IOException {
             try (exchange) {
-                exchange.getRequestBody().readAllBytes();
+                requests.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                 Response reply = replies.poll();
                 if (reply == null) {
                     reply = new Response(500, "{}");

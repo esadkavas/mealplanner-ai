@@ -45,7 +45,7 @@ public final class EvalMain {
             try (AppContext app = AppContext.start(config, model -> new TracingLLMClient(model, attributes),
                     tools -> new TracingToolExecutor(tools, attributes))) {
                 EvalSession session = new EvalSession(app.facade(), app.model(), Clock.systemDefaultZone(),
-                        shorter(config.callTimeout(), shorter(config.totalTimeout(), EvalSession.ROUTING_BUDGET)));
+                        configured.totalTimeout());
                 BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
                 PrintWriter out = new PrintWriter(new OutputStreamWriter(System.out, StandardCharsets.UTF_8));
                 serve(in, out, session);

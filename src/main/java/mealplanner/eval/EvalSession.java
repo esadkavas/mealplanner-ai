@@ -19,6 +19,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import io.opentelemetry.context.Scope;
+
+import mealplanner.agent.InputDeadline;
 import mealplanner.agent.LLMClient;
 import mealplanner.agent.LLMException;
 import mealplanner.domain.AppState;
@@ -36,7 +39,8 @@ import mealplanner.service.SearchFilter;
 import mealplanner.ui.TextFormat;
 
 final class EvalSession {
-    static final Duration ROUTING_BUDGET = Duration.ofSeconds(12);
+    // Leave time for local processing and the template's OTLP flush and shutdown.
+    private static final Duration INPUT_MODEL_BUDGET = Duration.ofSeconds(85);
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String CAPABILITIES = "I can recommend recipes, create or revise meal plans, suggest ingredient "
             + "substitutions, view or update preferences and pantry, list or search recipes, and make a shopping list.";
@@ -64,10 +68,12 @@ final class EvalSession {
     }
 
     Reply answer(String message) {
-        Instant routingDeadline = Instant.now().plus(routingTimeout);
+        Instant started = Instant.now();
+        Instant deadline = started.plus(INPUT_MODEL_BUDGET);
+        Instant routingDeadline = started.plus(routingTimeout);
         AppState state = facade.snapshot();
         Reply reply;
-        try {
+        try (Scope ignored = InputDeadline.open(deadline)) {
             reply = handleMessage(message, state, routingDeadline);
         } catch (LLMException e) {
             reply = new Reply(e.kind() == LLMException.Kind.FORMAT
@@ -142,15 +148,17 @@ final class EvalSession {
     }
 
     private Reply dispatch(JsonNode node, AppState state) {
-        Route route = new Route(node);
-        return switch (route.text("operation")) {
+        Route envelope = new Route(node);
+        String operation = envelope.text("operation");
+        Route route = node.has("parameters") ? new Route(node.get("parameters")) : envelope;
+        return switch (operation) {
             case "recommend" -> {
                 var result = facade.recommend(route.withWishes("request", true));
                 yield result.isSuccess()
                         ? Reply.ok(result.message() + "\n\n" + TextFormat.recommendations(result.data(), facade.catalogue()))
                         : resultReply(result);
             }
-            case "create_plan" -> createPlan(route, state);
+            case "create_plan" -> createPlan(route.withoutNullPlanFields(), state);
             case "revise_plan" -> state.getPlans().isEmpty() ? Reply.ok(NO_SAVED_PLAN)
                     : preview(facade.revisePlan(route.reference("planId", "P"), route.withWishes("request", true)), state);
             case "substitute" -> preview(facade.substitute(route.reference("recipeId", "R"), route.text("ingredientId"),
@@ -339,6 +347,16 @@ final class EvalSession {
             if (node == null || !node.isObject()) {
                 throw new InvalidRoute("what you want MealPlanner to do");
             }
+        }
+
+        Route withoutNullPlanFields() {
+            ObjectNode copy = ((ObjectNode) node).deepCopy();
+            for (String field : List.of("days", "slots", "servings", "noRepeat")) {
+                if (copy.path(field).isNull()) {
+                    copy.remove(field);
+                }
+            }
+            return new Route(copy);
         }
 
         void addDefault(List<String> defaults, String field, String description) {

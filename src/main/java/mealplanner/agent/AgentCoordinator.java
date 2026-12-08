@@ -44,7 +44,7 @@ public class AgentCoordinator {
     }
 
     public AgentRun run(TaskType task, String taskPrompt, ToolScope scope, JsonNode outputSchema) throws AgentException {
-        Instant deadline = Instant.now().plus(totalTimeout);
+        Instant deadline = InputDeadline.cap(Instant.now().plus(totalTimeout));
         AgentContext context = new AgentContext(task, AgentPrompts.SYSTEM, taskPrompt, tools.specsFor(task), deadline);
         List<TraceStep> steps = new ArrayList<>();
         TokenUsage usage = TokenUsage.NONE;
