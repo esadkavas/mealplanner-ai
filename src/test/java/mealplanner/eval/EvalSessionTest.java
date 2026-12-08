@@ -2,6 +2,7 @@ package mealplanner.eval;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -18,6 +19,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 import org.junit.Test;
 
@@ -30,6 +32,7 @@ import mealplanner.agent.LLMException;
 import mealplanner.agent.ScriptedLLM;
 import mealplanner.agent.ToolRegistry;
 import mealplanner.domain.AppState;
+import mealplanner.domain.MealSlot;
 import mealplanner.domain.Recipe;
 import mealplanner.facade.PlannerFacade;
 import mealplanner.service.ProfileInput;
@@ -346,6 +349,104 @@ public class EvalSessionTest {
         assertEquals(3, facade.snapshot().getProfile().householdServings());
         assertTrue(answer("Update preferences").contains("which preference to change"));
         assertEquals(1, store.saves);
+    }
+
+    @Test
+    public void case04RevisesPendingPlanAndSavesOnlyTheRevisedSecondDinner() throws Exception {
+        route("create_plan", "\"days\":3,\"slots\":[\"dinner\"],\"servings\":2,\"noRepeat\":true");
+        router.finalJson("""
+                {"operation":"revise_plan","parameters":{"planId":"","request":"Change the second dinner to a vegetarian option."}}
+                """);
+        router.finalJson("""
+                {"operation":"confirm_pending","parameters":{}}
+                """);
+        scriptDinnerPlan(List.of("Red Lentil Soup", "Chicken Rice Bowl", "Black Bean Tacos"));
+        String replacement = "[" + entry(2, "Chickpea Coconut Curry") + "]";
+        agent.tool("readPlan", "{\"planId\":\"P01\"}").tool("searchRecipes", "{\"text\":\"curry\"}")
+                .tool("checkPlan", "{\"entries\":" + replacement + "}").ready()
+                .finalJson(planDraft("replacements", replacement));
+
+        String initial = answer("Plan three dinners for two, no repeats.");
+        assertTrue(initial, initial.contains("Chicken Rice Bowl") && initial.contains(CONFIRMATION));
+        assertTrue(facade.snapshot().getPlans().isEmpty());
+        String revised = answer("I'd like to change the second dinner to a vegetarian option. Show me the revised preview.");
+        assertTrue(revised, revised.contains("Day 2 Dinner: Chicken Rice Bowl  ->  Chickpea Coconut Curry"));
+        assertTrue(revised, revised.contains("readPlan") && revised.contains("checkPlan"));
+        assertTrue(revised.contains(CONFIRMATION));
+        assertFalse(revised.contains("There is no saved plan"));
+        assertEquals(0, store.saves);
+        assertTrue(facade.snapshot().getPlans().isEmpty());
+
+        assertTrue(answer("Save the revised plan.").contains("Saved plan P01"));
+        assertEquals(1, store.saves);
+        assertEquals(1, store.saved.getPlans().size());
+        var plan = store.saved.findPlan("P01").orElseThrow();
+        assertEquals(List.of("Red Lentil Soup", "Chickpea Coconut Curry", "Black Bean Tacos"),
+                plan.getMeals().stream().map(meal -> meal.getRecipeSnapshot().getTitle()).toList());
+        assertEquals(LocalDate.of(2026, 12, 8), plan.getStartDate());
+        assertEquals(3, plan.getDays());
+        assertEquals(Set.of(MealSlot.DINNER), plan.getSlots());
+        assertTrue(plan.getMeals().stream().allMatch(meal -> meal.getServings() == 2));
+        assertTrue(plan.isNoRepeat());
+        assertNull(plan.getDerivedFrom());
+        JsonNode routing = JSON.readTree(router.seenFinishContexts.get(1).taskPrompt());
+        assertTrue(routing.path("savedPlans").isEmpty());
+        assertTrue(routing.path("pendingPlan").path("meals").get(1).asText().contains("Chicken Rice Bowl"));
+    }
+
+    @Test
+    public void pendingPlanReplyExplainsItIsUnsavedInsteadOfOfferingToCreateAnother() {
+        route("create_plan", "\"days\":1");
+        route("shopping_list", "");
+        route("clarify", "\"message\":\"Which plan would you like a shopping list for?\"");
+        scriptDinnerPlan(List.of("Red Lentil Soup"));
+        answer("Plan one dinner.");
+
+        for (int i = 0; i < 2; i++) {
+            String reply = answer("Make a shopping list for the preview.");
+            assertTrue(reply, reply.contains("still an unsaved preview"));
+            assertTrue(reply.contains(CONFIRMATION));
+            assertFalse(reply.contains("There is no saved plan"));
+        }
+        assertEquals(0, store.saves);
+    }
+
+    @Test
+    public void previewRevisionExplainsWhenTheRequestedMealAlreadyQualifies() {
+        route("create_plan", "\"days\":2");
+        route("revise_plan", "\"request\":\"Change the second dinner to a vegetarian option.\"");
+        scriptDinnerPlan(List.of("Red Lentil Soup", "Chickpea Coconut Curry"));
+        agent.tool("readPlan", "{\"planId\":\"P01\"}").tool("searchRecipes", "{}").ready().finalJson("""
+                {"status":"OK","message":"","explanation":"The second dinner is already vegetarian because it is chickpea curry.",
+                "replacements":[]}
+                """);
+        answer("Plan two dinners.");
+        String reply = answer("Make the second dinner vegetarian.");
+        assertTrue(reply, reply.contains("No meals changed. The second dinner is already vegetarian"));
+        assertFalse(reply.contains("Changed meals:"));
+        assertTrue(reply.contains(CONFIRMATION));
+        assertEquals(0, store.saves);
+    }
+
+    @Test
+    public void confirmationCannotSaveOriginalAfterAnUnsuccessfulPendingRevision() {
+        route("create_plan", "\"days\":2");
+        route("revise_plan", "\"request\":\"Change the second dinner to a vegetarian option.\"");
+        route("confirm_pending", "");
+        scriptDinnerPlan(List.of("Red Lentil Soup", "Chicken Rice Bowl"));
+        agent.tool("searchRecipes", "{}").ready().finalJson("""
+                {"status":"OK","message":"","explanation":"","replacements":[]}
+                """);
+        answer("Plan two dinners.");
+
+        String reply = answer("Make the second dinner vegetarian.");
+        assertTrue(reply, reply.contains("did not explain why"));
+        assertFalse(reply.contains(CONFIRMATION));
+        String confirm = answer("Save the revised plan.");
+        assertTrue(confirm, confirm.contains("The requested revision has not been applied."));
+        assertTrue(confirm.contains("Ask to retry the revision"));
+        assertTrue(facade.snapshot().getPlans().isEmpty());
+        assertEquals(0, store.saves);
     }
 
     private void scriptDinnerPlan(List<String> titles) {

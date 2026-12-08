@@ -131,11 +131,20 @@ public class PlanService {
      * validated against the current profile, including the unchanged meals.
      */
     public MealPlan revise(MealPlan source, PlanDraft replacements, AppState state) {
+        return revise(source, replacements, state, false);
+    }
+
+    /** Allows an explained no-op when revising an unsaved preview. */
+    public MealPlan revisePreview(MealPlan source, PlanDraft replacements, AppState state) {
+        return revise(source, replacements, state, true);
+    }
+
+    private MealPlan revise(MealPlan source, PlanDraft replacements, AppState state, boolean unsaved) {
         MealPlan copy = source.deepCopy();
         PlanRequest request = PlanRequest.of(copy);
         List<String> problems = new ArrayList<>();
         Map<String, Recipe> chosen = new HashMap<>();
-        if (replacements.entries().isEmpty()) {
+        if (!unsaved && replacements.entries().isEmpty()) {
             throw new DomainException("The revision did not replace any meal.");
         }
         for (PlanDraft.Entry entry : replacements.entries()) {
@@ -163,7 +172,7 @@ public class PlanService {
             throw new DomainException(problems);
         }
         MealPlanBuilder builder = MealPlanBuilder.start(request)
-                .derivedFrom(source.getId())
+                .derivedFrom(unsaved ? source.getDerivedFrom() : source.getId())
                 .explanation(replacements.explanation());
         boolean changed = false;
         for (MealEntry entry : copy.getMeals()) {
@@ -174,10 +183,16 @@ public class PlanService {
             builder.addMeal(entry.getDay(), entry.getSlot(),
                     replacement != null ? replacement : entry.getRecipeSnapshot(), entry.getServings());
         }
-        if (!changed) {
+        if (!changed && !unsaved) {
             throw new DomainException("The revision chose the same recipes, so nothing would change.");
         }
+        if (!changed && (replacements.explanation() == null || replacements.explanation().isBlank())) {
+            throw new DomainException("The revision changed no meals and did not explain why.");
+        }
         MealPlan revised = builder.build();
+        if (!changed) {
+            revised.setExplanation("No meals changed. " + revised.getExplanation());
+        }
         ValidationResult check = validate(revised, state.getProfile());
         if (!check.isValid()) {
             throw new DomainException(check.allMessages());

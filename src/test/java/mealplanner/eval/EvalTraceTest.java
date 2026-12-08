@@ -84,11 +84,14 @@ public class EvalTraceTest {
         try (GeminiFixture gemini = new GeminiFixture(); AppContext app = start(gemini)) {
             gemini.text("{\"operation\":\"recommend\",\"request\":\"Dinner\"}");
             gemini.replies.add(new Response(503, "{\"error\":{\"message\":\"" + KEY + "\"}}"));
+            gemini.replies.add(new Response(503, "{\"error\":{\"message\":\"" + KEY + "\"}}"));
             List<SpanData> spans = run(app, "Recommend a dinner.", true);
-            assertEquals(3, spans.size());
+            assertEquals(4, spans.size());
             assertHierarchy(spans, StatusCode.ERROR);
-            assertEquals("chat " + MODEL, spans.get(1).getName());
-            assertEquals(StatusCode.ERROR, spans.get(1).getStatus().getStatusCode());
+            for (SpanData attempt : spans.subList(1, 3)) {
+                assertEquals("chat " + MODEL, attempt.getName());
+                assertEquals(StatusCode.ERROR, attempt.getStatus().getStatusCode());
+            }
             assertFalse(spans.toString().contains(KEY));
             assertFalse(spans.toString().contains(gemini.baseUrl()));
         }

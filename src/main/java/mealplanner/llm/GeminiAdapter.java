@@ -67,6 +67,7 @@ public class GeminiAdapter implements LLMClient {
     static final Duration DEFAULT_RATE_LIMIT_WAIT = Duration.ofSeconds(10);
     private static final Duration MIN_TIME_AFTER_WAIT = Duration.ofSeconds(5);
     private static final Duration EVAL_MIN_TIME_AFTER_WAIT = Duration.ofSeconds(10);
+    private static final Duration SERVICE_UNAVAILABLE_RETRY_WAIT = Duration.ofSeconds(1);
     private static final Pattern RETRY_INFO_SECONDS = Pattern.compile("[0-9]+(?:[.][0-9]{1,9})?s");
 
     private final String apiKey;
@@ -316,10 +317,12 @@ public class GeminiAdapter implements LLMClient {
                     "AI features need a Gemini API key. Copy .env.example to .env and set GEMINI_API_KEY.");
         }
         HttpResponse<String> response = send(body, context);
-        if (response.statusCode() == 429) {
+        boolean evaluation = InputDeadline.active() || context.taskType() == TaskType.EVAL_ROUTE;
+        if (response.statusCode() == 503 && evaluation && waitForRetry(SERVICE_UNAVAILABLE_RETRY_WAIT, context, true)) {
+            response = send(body, context);
+        } else if (response.statusCode() == 429) {
             Optional<Duration> suggested = suggestedRetryDelay(response);
             Duration wait = suggested.orElse(context.taskType() == TaskType.EVAL_ROUTE ? null : DEFAULT_RATE_LIMIT_WAIT);
-            boolean evaluation = InputDeadline.active() || context.taskType() == TaskType.EVAL_ROUTE;
             if (waitForRetry(wait, context, evaluation)) {
                 response = send(body, context);
                 if (response.statusCode() == 429) {

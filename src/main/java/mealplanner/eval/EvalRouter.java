@@ -25,12 +25,14 @@ final class EvalRouter {
             Java applies defaults for unspecified values. Put food constraints in wishes.
             Use recommend for open questions about what to eat or cook. Use search_recipes or list_recipes
             for explicit search or list requests. For a supported operation that cannot run yet, such as
-            a revision with no saved plan, use clarify. Use unsupported only for out-of-domain requests
+            a revision with neither a saved plan nor a pending plan preview, use clarify.
+            Use unsupported only for out-of-domain requests
             and explain the specific limitation in your own words.
             Use confirm_pending or discard_pending only when a preview exists and the current message
             clearly decides its fate. Never infer confirmation from prior turns or a new change request.
 
-            For recommend and revise_plan give request; revise_plan also needs planId.
+            For recommend and revise_plan give request. When the user wants to change pendingPlan,
+            omit planId and use revise_plan. Include planId only when revising a saved plan.
             Substitute needs recipeId, ingredientId and request. Show plan and shopping list need planId.
             Preference changes use diet, excludedIds, servings or maxMinutes. Pantry changes need
             ingredientId, action (set or remove), and for set, quantity as a decimal string in the catalogue unit.

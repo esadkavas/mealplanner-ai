@@ -289,17 +289,46 @@ public class PlannerFacade {
         if (source == null) {
             return Result.failure("No plan '" + planRef + "'. Use an alias such as P01 or a plan ID.");
         }
+        return revisePlan(source, text, snapshot, false);
+    }
+
+    /** Revises an unsaved plan in a private tool snapshot. The original preview is never persisted. */
+    public Result<Proposal> revisePlanPreview(Proposal preview, String request) {
+        String text = request == null ? "" : request.trim();
+        Result<Proposal> blocked = checkAiRequest(text, true);
+        if (blocked != null) {
+            return blocked;
+        }
+        AppState base = state.deepCopy();
+        if (preview.kind() != ProposalKind.PLAN || !preview.isCurrent(base.getRevision())) {
+            return Result.failure("This plan preview is no longer current. Please generate a new preview.");
+        }
+
+        return revisePlan(preview.plan().deepCopy(), text, base, true);
+    }
+
+    private Result<Proposal> revisePlan(MealPlan source, String request, AppState base, boolean unsaved) {
+        AppState tools = base;
+        if (unsaved) {
+            tools = base.deepCopy();
+            tools.addPlan(source);
+        }
+        String text = unsaved ? request + """
+
+                If the requested meals already satisfy the requested change, keep them. Return OK with
+                an empty replacements list and explain in explanation which meals already satisfy it and why.
+                """ : request;
         AgentRun run = null;
         try {
             JsonNode schema = AgentPrompts.reviseSchema();
-            run = agent.run(TaskType.REVISE, AgentPrompts.revise(snapshot, source, text), ToolScope.revise(snapshot, source), schema);
+            run = agent.run(TaskType.REVISE, AgentPrompts.revise(tools, source, text), ToolScope.revise(tools, source), schema);
             Drafts.Status status = Drafts.status(run, schema);
             if (status != Drafts.Status.OK) {
                 return declined(status, run);
             }
             PlanDraft draft = Drafts.planEntries(run, "replacements");
-            MealPlan revised = plans.revise(source, draft, snapshot);
-            return completed(planPreview(revised, plans.diff(source, revised), snapshot, draft.explanation(), run.trace()), run);
+            MealPlan revised = unsaved ? plans.revisePreview(source, draft, base) : plans.revise(source, draft, base);
+            return completed(planPreview(revised, plans.diff(source, revised), base, revised.getExplanation(), run.trace()), run);
         } catch (AgentException e) {
             return agentFailed(e);
         } catch (DomainException e) {

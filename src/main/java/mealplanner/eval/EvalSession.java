@@ -25,6 +25,7 @@ import mealplanner.agent.InputDeadline;
 import mealplanner.agent.LLMClient;
 import mealplanner.agent.LLMException;
 import mealplanner.domain.AppState;
+import mealplanner.domain.MealPlan;
 import mealplanner.domain.MealSlot;
 import mealplanner.domain.PlanRequest;
 import mealplanner.domain.PreferenceProfile;
@@ -48,6 +49,7 @@ final class EvalSession {
     private static final Pattern MISSING_PLAN = Pattern.compile("\\bno (?:active )?saved plans?\\b");
     private static final Pattern ASK_WHICH_PLAN = Pattern.compile("\\bwhich (?:saved )?plan\\b");
     private static final String CONFIRMATION = "Reply 'yes' to save it or 'no' to discard it.";
+    private static final String REVISION_PENDING = "The plan is still an unsaved preview. Ask to retry the revision or reply 'no' to discard it.";
     private static final Pattern CONFIRM = Pattern.compile("(?:yes(?: please| save(?: it)?)?|save it|confirm)");
     private static final Pattern DECLINE = Pattern.compile("(?:no(?: thanks| discard(?: it)?)?|discard it|cancel)");
     private static final int HISTORY_TURNS = 4;
@@ -95,7 +97,7 @@ final class EvalSession {
             response += "\n\nNothing was saved.";
         }
         if (pending != null) {
-            response += "\n" + CONFIRMATION;
+            response += "\n" + (pending.saveBlocked() ? REVISION_PENDING : CONFIRMATION);
         }
         history.addLast(new Turn(shorten(message, PlannerFacade.MAX_REQUEST_CHARS), shorten(response, HISTORY_ANSWER_LIMIT)));
         if (history.size() > HISTORY_TURNS) {
@@ -125,13 +127,13 @@ final class EvalSession {
         context.put("pantry", TextFormat.pantry(state.getPantry(), facade.catalogue()));
         context.put("pendingPreview", pending != null);
         ArrayNode plans = context.putArray("savedPlans");
-        state.getPlans().values().forEach(plan -> {
-            ObjectNode item = plans.addObject().put("id", state.planAlias(plan.getId()))
-                    .put("summary", TextFormat.planLine(state, plan));
-            ArrayNode meals = item.putArray("meals");
-            plan.getMeals().forEach(meal -> meals.add(plan.dateOf(meal.getDay()) + " " + meal.getSlot().label()
-                    + " " + meal.getRecipeSnapshot().getTitle()));
-        });
+        state.getPlans().values().forEach(plan -> addMeals(plans.addObject().put("id", state.planAlias(plan.getId()))
+                .put("summary", TextFormat.planLine(state, plan)), plan));
+        Proposal planPreview = pendingPlan();
+        if (planPreview != null) {
+            addMeals(context.putObject("pendingPlan").put("startDate", planPreview.plan().getStartDate().toString()),
+                    planPreview.plan());
+        }
         ArrayNode recipes = context.putArray("recipes");
         state.getRecipes().values().forEach(recipe -> {
             ObjectNode item = recipes.addObject().put("id", state.recipeAlias(recipe.getId()))
@@ -147,6 +149,12 @@ final class EvalSession {
         return context.put("currentMessage", message);
     }
 
+    private static void addMeals(ObjectNode context, MealPlan plan) {
+        ArrayNode meals = context.putArray("meals");
+        plan.getMeals().forEach(meal -> meals.add(plan.dateOf(meal.getDay()) + " " + meal.getSlot().label()
+                + " " + meal.getRecipeSnapshot().getTitle()));
+    }
+
     private Reply dispatch(JsonNode node, AppState state) {
         Route envelope = new Route(node);
         String operation = envelope.text("operation");
@@ -159,8 +167,7 @@ final class EvalSession {
                         : resultReply(result);
             }
             case "create_plan" -> createPlan(route.withoutNullPlanFields(), state);
-            case "revise_plan" -> state.getPlans().isEmpty() ? Reply.ok(NO_SAVED_PLAN)
-                    : preview(facade.revisePlan(route.reference("planId", "P"), route.withWishes("request", true)), state);
+            case "revise_plan" -> revisePlan(route, state);
             case "substitute" -> preview(facade.substitute(route.reference("recipeId", "R"), route.text("ingredientId"),
                     route.withWishes("request", true)), state);
             case "show_preferences" -> Reply.ok(TextFormat.profile(state.getProfile()));
@@ -175,12 +182,12 @@ final class EvalSession {
                 yield result.isSuccess()
                         ? Reply.ok(result.message() + "\n" + recipeList(state, result.data())) : resultReply(result);
             }
-            case "show_plan" -> state.getPlans().isEmpty() ? Reply.ok(NO_SAVED_PLAN)
+            case "show_plan" -> state.getPlans().isEmpty() ? noSavedPlan()
                     : Reply.ok(state.findPlan(route.reference("planId", "P")).map(plan -> TextFormat.plan(state, plan))
                             .orElse("No saved plan matches that ID."));
             case "shopping_list" -> {
                 if (state.getPlans().isEmpty()) {
-                    yield Reply.ok(NO_SAVED_PLAN);
+                    yield noSavedPlan();
                 }
                 var result = facade.shopping(route.reference("planId", "P"));
                 yield result.isSuccess() ? Reply.ok(TextFormat.shopping(state, result.data())) : resultReply(result);
@@ -193,22 +200,51 @@ final class EvalSession {
         };
     }
 
-    private static Reply clarify(String message, AppState state) {
+    private Reply clarify(String message, AppState state) {
         String reason = message.toLowerCase(Locale.ROOT);
         if (state.getPlans().isEmpty()
                 && (MISSING_PLAN.matcher(reason).find() || ASK_WHICH_PLAN.matcher(reason).find())) {
-            return Reply.ok(NO_SAVED_PLAN);
+            return noSavedPlan();
         }
         return Reply.ok(message);
     }
 
-    private static Reply unsupported(Route route, AppState state) {
+    private Reply unsupported(Route route, AppState state) {
         String reason = route.optionalText("message", "That request is outside MealPlanner's supported operations.");
         if (MISSING_PLAN.matcher(reason.toLowerCase(Locale.ROOT)).find()) {
-            return Reply.ok(state.getPlans().isEmpty() ? NO_SAVED_PLAN
-                    : "Which saved plan should I use?");
+            return state.getPlans().isEmpty() ? noSavedPlan() : Reply.ok("Which saved plan should I use?");
         }
         return Reply.ok(reason + "\n\n" + CAPABILITIES);
+    }
+
+    private Reply revisePlan(Route route, AppState state) {
+        Proposal source = pendingPlan();
+        if (source != null && route.omittedOptionalText("planId")) {
+            // A later confirmation cannot save the old plan if this revision is unsuccessful.
+            pending = pending.blockSave();
+            Result<Proposal> revision = facade.revisePlanPreview(source, route.withWishes("request", true));
+            return preview(revision, state);
+        }
+        if (state.getPlans().isEmpty()) {
+            return noSavedPlan();
+        }
+        return preview(facade.revisePlan(route.reference("planId", "P"), route.withWishes("request", true)), state);
+    }
+
+    private Proposal pendingPlan() {
+        Proposal proposal = pending == null ? null : pending.proposal();
+        return proposal != null && proposal.plan() != null ? proposal : null;
+    }
+
+    private Reply noSavedPlan() {
+        if (pending == null) {
+            return Reply.ok(NO_SAVED_PLAN);
+        }
+        if (pendingPlan() == null) {
+            return Reply.ok("The current preview is for another change. You can confirm or discard it, then ask to create a plan.");
+        }
+        return Reply.ok(pending.saveBlocked() ? "The requested revision has not been applied."
+                : "The plan is still an unsaved preview. Ask to revise it, or save it to use it as a saved plan.");
     }
 
     private Reply createPlan(Route route, AppState state) {
@@ -285,7 +321,7 @@ final class EvalSession {
             return resultReply(result);
         }
         Proposal proposal = result.data();
-        setPending(new Pending(() -> facade.accept(proposal), () -> facade.reject(proposal)));
+        setPending(new Pending(() -> facade.accept(proposal), () -> facade.reject(proposal), proposal, false));
         return Reply.ok(TextFormat.proposal(state, proposal, facade.catalogue()));
     }
 
@@ -294,6 +330,9 @@ final class EvalSession {
             return Reply.ok("There is no preview waiting.");
         }
         if (confirm) {
+            if (pending.saveBlocked()) {
+                return Reply.ok("The requested revision has not been applied.");
+            }
             Pending current = pending;
             pending = null;
             return resultReply(current.save().get());
@@ -337,7 +376,15 @@ final class EvalSession {
         return text.length() <= limit ? text : text.substring(0, limit) + "…";
     }
 
-    private record Pending(Supplier<Result<?>> save, Runnable discard) {}
+    private record Pending(Supplier<Result<?>> save, Runnable discard, Proposal proposal, boolean saveBlocked) {
+        Pending(Supplier<Result<?>> save, Runnable discard) {
+            this(save, discard, null, false);
+        }
+
+        Pending blockSave() {
+            return new Pending(save, discard, proposal, true);
+        }
+    }
     private record Turn(String user, String assistant) {}
 
     private static final class InvalidRoute extends RuntimeException {

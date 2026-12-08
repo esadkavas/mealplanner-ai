@@ -264,6 +264,36 @@ public class GeminiAdapterTest {
     }
 
     @Test
+    public void evaluationRoutingAndAgentRetry503OnceThenSucceed() throws Exception {
+        server.reply(503, "{}").reply(200, FakeGeminiServer.text("{\"operation\":\"show_pantry\"}"))
+                .reply(503, "{}").reply(200, FakeGeminiServer.text("READY"));
+        GeminiAdapter client = adapter(Duration.ofSeconds(2));
+        AgentDraft route = client.finish(routingContext(), MAPPER.createObjectNode());
+        assertEquals("show_pantry", route.json().path("operation").asText());
+        try (var ignored = InputDeadline.open(Instant.now().plusSeconds(15))) {
+            assertTrue(client.nextStep(context()) instanceof AgentStep.FinalReady);
+        }
+        assertEquals(4, server.received.size());
+        assertEquals(server.received.get(0).body(), server.received.get(1).body());
+        assertEquals(server.received.get(2).body(), server.received.get(3).body());
+    }
+
+    @Test
+    public void evaluation503DoesNotRetryWithInsufficientBudgetAndNormalCallsDoNotRetry() {
+        server.reply(503, "{}").reply(503, "{}");
+        GeminiAdapter client = adapter(Duration.ofSeconds(2));
+        try (var ignored = InputDeadline.open(Instant.now().plusSeconds(10))) {
+            LLMException e = assertThrows(LLMException.class,
+                    () -> client.finish(routingContext(), MAPPER.createObjectNode()));
+            assertEquals(LLMException.Kind.UNAVAILABLE, e.kind());
+            assertTrue(e.getMessage().contains("HTTP 503"));
+        }
+        assertEquals(LLMException.Kind.UNAVAILABLE,
+                assertThrows(LLMException.class, () -> client.nextStep(context())).kind());
+        assertEquals(2, server.received.size());
+    }
+
+    @Test
     public void retryAfterParsesSecondsAndHttpDate() {
         Instant now = Instant.parse("2026-12-07T12:00:00Z");
         assertEquals(Duration.ofSeconds(7), GeminiAdapter.retryAfter("7", now).orElseThrow());

@@ -462,3 +462,45 @@ No key was found in the output or the results folder.
 **Accepted / changed:** accepted. Decision on the rate limit: the Gemini key stays on the free tier. The
 retry worked live, and the official Cases are run one at a time with a 90-second pause between them so each
 Case starts with a fresh per-minute quota.
+
+**Commit (Step 9):** `170d23e` Treat blank routing values as omitted and fix retry timing and time zone -
+https://github.com/esadkavas/mealplanner-ai/commit/170d23e (pushed). This is the code used for all ten official
+KUMA Cases. Agent profile commits: `9cb9e1b` (full profile, rejected twice by KUMA's Case generator) and
+`34a46c9` (compact profile used for Cases 02-10).
+
+## Step 10 - Improvement from the official Cases: revise an unsaved preview, retry HTTP 503 (Dec 7, 2026)
+
+**Why:** official Case 04 (`run_3e63c6047f5042a6ae8b55b83a4416d7`, Judge: issue, 2 high-severity issues).
+With a plan preview pending, "I'd like to change the second dinner to a vegetarian option. Show me the
+revised preview." was routed to `revise_plan` with an empty planId; EvalSession answered "There is no saved
+plan yet. Would you like to create one?" and still appended "Reply 'yes' to save it or 'no' to discard it.";
+then "Save the revised plan." saved the original, unrevised preview as P01. Official Case 05
+(`run_e5b1dba5b8f34de9a66cb7b47fee5b36`) showed a routing call failing at once on Gemini HTTP 503.
+
+**Prompt (main points):** do not rebuild or retag `mealplanner-eval:course` or touch kuma-eval/my-agent.jar
+or kuma-eval/results while the official Cases run (use a separate `mealplanner-eval:retest` image); revise a
+pending plan preview when revise_plan has no planId (only the requested meals, same structure, nothing saved
+until confirmation, reusing the existing revision logic and validation, GUI/CLI unchanged); never combine
+"no saved plan" with the confirmation reminder; explain when the requested meal already qualifies; retry a
+503 once in evaluation mode if 10 seconds remain; tests replaying Case 04's three inputs; do not commit.
+
+**Codex answered (summary):** `PlannerFacade.revisePlanPreview` runs the existing revise agent and
+validation on a private copy of the state that contains the unsaved plan (nothing is persisted);
+`PlanService.revisePreview` allows an explained "no change" for previews ("No meals changed. ..."). In
+EvalSession, `revise_plan` without a planId revises the pending plan preview; the save of the old preview is
+blocked while a revision is attempted, so a failed revision cannot be saved as if it were revised ("The
+requested revision has not been applied."); "no saved plan" replies now say when a preview is still unsaved;
+the routing context includes the pending plan's meals and the router prompt says to omit planId for it.
+GeminiAdapter retries HTTP 503 once after 1 second in evaluation mode when 10 seconds remain. Six new tests
+(Case 04 replay saving only the revised second dinner; unsaved-preview reply; already-vegetarian
+explanation; blocked save after a failed revision; 503 retry; no retry without budget). `./gradlew build`:
+145 tests, 0 failures. Offline preflight on `mealplanner-eval:retest`: 4 Inputs PASS, including a routing 503
+retry and a saved P01 that changed only the second dinner. The official image, JAR and results were untouched.
+
+**How I checked it:** reviewed the diff with Claude. The saved-plan revision path used by the GUI and CLI is
+unchanged (same public `revisePlan(planRef, request)`); validation still runs on the revised preview; the
+derived-from link is not set to a plan that was never saved; 139 + 6 = 145 tests matches the diff. Limitation:
+after a failed revision the old preview can only be revised again or discarded, not saved as it was.
+Live before/after check with Case 04's exact KUMA inputs: see "Retest" below.
+
+**Accepted / changed:** accepted.
