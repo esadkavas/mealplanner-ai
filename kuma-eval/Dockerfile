@@ -9,4 +9,5 @@ COPY evaluate.py preflight.py java_session.py local_model.py ./
 COPY requirement.md my-agent.jar /workspace/
 ENV OTEL_TRACES_EXPORTER=otlp OTEL_METRICS_EXPORTER=none OTEL_LOGS_EXPORTER=none
 ENV PYTHONUNBUFFERED=1
+ENV TZ=America/Toronto
 CMD ["python", "evaluate.py"]

@@ -310,6 +310,44 @@ public class EvalSessionTest {
         assertEquals(0, store.saves);
     }
 
+    @Test
+    public void blankStartDateUsesTomorrowInTheTypedLunchPlan() {
+        router.finalJson("""
+                {"operation":"create_plan","parameters":{
+                "days":4,"slots":["lunch"],"servings":null,"noRepeat":true,"startDate":"","wishes":"   "}}
+                """);
+        List<String> titles = List.of("Red Lentil Soup", "Chickpea Coconut Curry", "Black Bean Tacos",
+                "Spinach Mushroom Pasta");
+        List<String> entries = new ArrayList<>();
+        for (int i = 0; i < titles.size(); i++) {
+            entries.add(entry(i + 1, titles.get(i)).replace("DINNER", "LUNCH"));
+        }
+        agent.tool("searchRecipes", "{}").ready().finalJson(planDraft("entries", "[" + String.join(",", entries) + "]"));
+
+        String preview = answer("Set up lunches for the next 4 days and do not repeat any dish.");
+        assertTrue(preview, preview.contains("starts 2026-12-08, 4 day(s), 2 serving(s) per meal, no repeats"));
+        assertTrue(preview, preview.contains("Defaults used: start date 2026-12-08 (tomorrow), household servings (2)."));
+        assertTrue(preview, preview.contains("Lunch"));
+        assertTrue(preview, preview.contains(CONFIRMATION));
+    }
+
+    @Test
+    public void blankOptionalStringsUseTheirNormalFallbacks() {
+        route("search_recipes", "\"text\":\"   \",\"wishes\":\" \"");
+        route("unsupported", "\"message\":\"  \"");
+        route("update_preferences", "\"diet\":\" \",\"servings\":3");
+        route("update_preferences", "\"diet\":\" \"");
+
+        assertTrue(answer("Search for recipes").contains("Red Lentil Soup"));
+        assertTrue(answer("Print a novel").contains("outside MealPlanner's supported operations"));
+        String preview = answer("Set household servings to three");
+        assertTrue(preview, preview.contains("unrestricted") && preview.contains(CONFIRMATION));
+        assertTrue(answer("yes").contains("Changes saved."));
+        assertEquals(3, facade.snapshot().getProfile().householdServings());
+        assertTrue(answer("Update preferences").contains("which preference to change"));
+        assertEquals(1, store.saves);
+    }
+
     private void scriptDinnerPlan(List<String> titles) {
         List<String> entries = new ArrayList<>();
         for (int day = 1; day <= titles.size(); day++) {

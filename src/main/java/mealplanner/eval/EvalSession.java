@@ -213,7 +213,8 @@ final class EvalSession {
 
     private Reply createPlan(Route route, AppState state) {
         List<String> defaults = new ArrayList<>();
-        LocalDate start = route.node().has("startDate") ? LocalDate.parse(route.text("startDate")) : LocalDate.now(clock).plusDays(1);
+        String startDate = route.optionalText("startDate", "");
+        LocalDate start = startDate.isEmpty() ? LocalDate.now(clock).plusDays(1) : LocalDate.parse(startDate);
         int days = route.optionalInteger("days", 7);
         int servings = route.optionalInteger("servings", state.getProfile().householdServings());
         boolean noRepeat = route.optionalFlag("noRepeat", false);
@@ -230,7 +231,9 @@ final class EvalSession {
         if (!result.isSuccess()) {
             return reply;
         }
-        route.addDefault(defaults, "startDate", "start date " + start + " (tomorrow)");
+        if (startDate.isEmpty()) {
+            defaults.add("start date " + start + " (tomorrow)");
+        }
         route.addDefault(defaults, "days", days + " days");
         route.addDefault(defaults, "slots", "dinner");
         route.addDefault(defaults, "servings", "household servings (" + servings + ")");
@@ -239,7 +242,8 @@ final class EvalSession {
     }
 
     private String preferencesPreview(Route route, PreferenceProfile profile) {
-        if (List.of("diet", "excludedIds", "servings", "maxMinutes").stream().noneMatch(route.node()::has)) {
+        if (route.omittedOptionalText("diet")
+                && List.of("excludedIds", "servings", "maxMinutes").stream().noneMatch(route.node()::has)) {
             throw new InvalidRoute("which preference to change");
         }
         ProfileInput update = new ProfileInput(route.optionalText("diet", profile.diet().label()),
@@ -387,13 +391,12 @@ final class EvalSession {
         }
 
         String optionalText(String field, String fallback) {
-            if (!node.has(field)) {
-                return fallback;
-            }
-            if (fallback.isEmpty() && node.path(field).isTextual() && node.path(field).textValue().isBlank()) {
-                return fallback;
-            }
-            return text(field);
+            return omittedOptionalText(field) ? fallback : text(field);
+        }
+
+        boolean omittedOptionalText(String field) {
+            JsonNode value = node.path(field);
+            return value.isMissingNode() || (value.isTextual() && value.textValue().isBlank());
         }
 
         int integer(String field) {

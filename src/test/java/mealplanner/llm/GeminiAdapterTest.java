@@ -224,7 +224,7 @@ public class GeminiAdapterTest {
     public void agentUsesRetryAfterWithinTheInputDeadline() throws Exception {
         server.rateLimit(rateLimited("0s"), "1").reply(200, FakeGeminiServer.text("READY"));
         long started = System.nanoTime();
-        try (var ignored = InputDeadline.open(Instant.now().plusSeconds(8))) {
+        try (var ignored = InputDeadline.open(Instant.now().plusSeconds(15))) {
             assertTrue(adapter(Duration.ofSeconds(2)).nextStep(context()) instanceof AgentStep.FinalReady);
         }
         assertEquals(2, server.received.size());
@@ -241,6 +241,24 @@ public class GeminiAdapterTest {
                     assertThrows(LLMException.class, () -> client.finish(route, MAPPER.createObjectNode())).kind());
             assertEquals(LLMException.Kind.RATE_LIMITED,
                     assertThrows(LLMException.class, () -> client.nextStep(context())).kind());
+        }
+        assertEquals(2, server.received.size());
+    }
+
+    @Test(timeout = 5_000)
+    public void evaluationReportsSuggestedDelayWithoutWaitingIfLessThanTenSecondsWouldRemain() {
+        server.rateLimit("{}", "56").reply(429, rateLimited("56.5s"));
+        GeminiAdapter client = adapter(Duration.ofSeconds(2));
+        try (var ignored = InputDeadline.open(Instant.now().plusSeconds(63))) {
+            LLMException route = assertThrows(LLMException.class,
+                    () -> client.finish(routingContext(), MAPPER.createObjectNode()));
+            assertEquals(LLMException.Kind.RATE_LIMITED, route.kind());
+            assertTrue(route.getMessage(), route.getMessage().contains("Gemini suggested waiting 56 seconds"));
+            AgentContext agent = new AgentContext(TaskType.RECOMMEND, "rules", "Dinner", List.of(),
+                    Instant.now().plusSeconds(80));
+            LLMException step = assertThrows(LLMException.class, () -> client.nextStep(agent));
+            assertEquals(LLMException.Kind.RATE_LIMITED, step.kind());
+            assertTrue(step.getMessage(), step.getMessage().contains("Gemini suggested waiting 56.5 seconds"));
         }
         assertEquals(2, server.received.size());
     }
@@ -294,6 +312,7 @@ public class GeminiAdapterTest {
             LLMException failure = assertThrows(LLMException.class,
                     () -> adapter(Duration.ofSeconds(5)).nextStep(context()));
             assertEquals(LLMException.Kind.TIMEOUT, failure.kind());
+            assertEquals("The AI provider did not answer before the request deadline.", failure.getMessage());
         }
     }
 

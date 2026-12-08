@@ -1,6 +1,7 @@
 package mealplanner.llm;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.ProxySelector;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -65,6 +66,7 @@ public class GeminiAdapter implements LLMClient {
     static final Duration MAX_RATE_LIMIT_WAIT = Duration.ofSeconds(30);
     static final Duration DEFAULT_RATE_LIMIT_WAIT = Duration.ofSeconds(10);
     private static final Duration MIN_TIME_AFTER_WAIT = Duration.ofSeconds(5);
+    private static final Duration EVAL_MIN_TIME_AFTER_WAIT = Duration.ofSeconds(10);
     private static final Pattern RETRY_INFO_SECONDS = Pattern.compile("[0-9]+(?:[.][0-9]{1,9})?s");
 
     private final String apiKey;
@@ -318,16 +320,19 @@ public class GeminiAdapter implements LLMClient {
             Optional<Duration> suggested = suggestedRetryDelay(response);
             Duration wait = suggested.orElse(context.taskType() == TaskType.EVAL_ROUTE ? null : DEFAULT_RATE_LIMIT_WAIT);
             boolean evaluation = InputDeadline.active() || context.taskType() == TaskType.EVAL_ROUTE;
-            // Evaluation retries can use any time left after the wait: send() caps the attempt.
-            Duration reserve = evaluation ? Duration.ZERO : MIN_TIME_AFTER_WAIT;
-            if (wait != null && (evaluation || wait.compareTo(MAX_RATE_LIMIT_WAIT) <= 0)
-                    && remaining(context).minus(reserve).compareTo(wait) > 0) {
-                sleep(wait);
+            if (waitForRetry(wait, context, evaluation)) {
                 response = send(body, context);
                 if (response.statusCode() == 429) {
                     throw new LLMException(LLMException.Kind.RATE_LIMITED, "The Gemini rate limit or free quota was "
                             + "exceeded (HTTP 429), even after waiting " + wait.toSeconds() + " seconds. Wait a minute and try again.");
                 }
+            } else if (evaluation && suggested.isPresent()) {
+                Duration delay = suggested.get();
+                String seconds = BigDecimal.valueOf(delay.getSeconds()).add(BigDecimal.valueOf(delay.getNano(), 9))
+                        .stripTrailingZeros().toPlainString();
+                throw new LLMException(LLMException.Kind.RATE_LIMITED,
+                        "The Gemini rate limit or free quota was exceeded (HTTP 429). Gemini suggested waiting "
+                                + seconds + " seconds. There is not enough time to retry this input.");
             }
         }
         if (response.statusCode() / 100 != 2) {
@@ -375,8 +380,10 @@ public class GeminiAdapter implements LLMClient {
             }
             return response;
         } catch (HttpTimeoutException e) {
-            throw new LLMException(LLMException.Kind.TIMEOUT,
-                    "The AI provider did not answer within " + timeout.toSeconds() + " seconds.", e);
+            long wholeSeconds = timeout.toSeconds();
+            String message = wholeSeconds == 0 ? "The AI provider did not answer before the request deadline."
+                    : "The AI provider did not answer within " + wholeSeconds + " seconds.";
+            throw new LLMException(LLMException.Kind.TIMEOUT, message, e);
         } catch (IOException e) {
             throw new LLMException(LLMException.Kind.UNAVAILABLE,
                     "Could not reach the AI provider (" + e.getClass().getSimpleName() + "). Check your internet connection.", e);
@@ -451,6 +458,19 @@ public class GeminiAdapter implements LLMClient {
             // No usable delay in the response body.
         }
         return Optional.empty();
+    }
+
+    private static boolean waitForRetry(Duration wait, AgentContext context, boolean evaluation) throws LLMException {
+        if (wait == null || (!evaluation && wait.compareTo(MAX_RATE_LIMIT_WAIT) > 0)) {
+            return false;
+        }
+        Duration reserve = evaluation ? EVAL_MIN_TIME_AFTER_WAIT : MIN_TIME_AFTER_WAIT;
+        int budget = remaining(context).minus(reserve).compareTo(wait);
+        if (budget < 0 || (!evaluation && budget == 0)) {
+            return false;
+        }
+        sleep(wait);
+        return !evaluation || remaining(context).compareTo(reserve) >= 0;
     }
 
     private static void sleep(Duration wait) throws LLMException {

@@ -114,8 +114,9 @@ public class AgentCoordinator {
     private void checkTime(Instant deadline, TaskType task, List<TraceStep> steps, TokenUsage usage, int calls)
             throws AgentException {
         if (Instant.now().isAfter(deadline)) {
-            String message = "The AI request took longer than " + totalTimeout.toSeconds()
-                    + " seconds and was stopped. Nothing was saved.";
+            long seconds = totalTimeout.toSeconds();
+            String message = seconds == 0 ? "The AI request took longer than the allotted time and was stopped. Nothing was saved."
+                    : "The AI request took longer than " + seconds + " seconds and was stopped. Nothing was saved.";
             steps.add(TraceStep.stopped("TIMEOUT", message));
             throw new AgentException(message, task, steps, usage, calls);
         }
