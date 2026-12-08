@@ -202,6 +202,9 @@ failed KUMA Input hard to diagnose.
 **Accepted / changed:** accepted all changes. The stderr detail (exception class name only, never its
 message) is added to the next prompt.
 
+**Commit (Steps 3-4):** `6077700` Add KUMA --eval-session entry point -
+https://github.com/esadkavas/mealplanner-ai/commit/6077700 (pushed; `origin/main` moved past it).
+
 ## Step 5 - Model and tool spans in the trace (Dec 7, 2026)
 
 **Prompt (main points):** under each Input's invoke_agent span, add one span per Gemini call (routing and the
@@ -249,3 +252,213 @@ current request, the latest tool result) is the part that would be cut.
 
 **Accepted / changed:** accepted the design. The truncation fix (cut from the middle, never drop the last
 message) goes into the next prompt together with the kuma-eval/ setup.
+
+**Commit (Step 5):** `d87758e` Export model and tool spans in KUMA traces -
+https://github.com/esadkavas/mealplanner-ai/commit/d87758e (pushed; `git log` showed `origin/main` at d87758e).
+
+## Step 6 - Truncation fix and kuma-eval/ in the repository (Dec 7, 2026)
+
+**Prompt (main points):** (1) when a model call's messages exceed the 16,000-character cap, keep every message
+and shorten the longest ones from the middle so the start and end of each survive (valid JSON, `.truncated`
+flag); use a documented KUMA size limit instead if one exists; test that a long routing context still shows
+the current user message. (2) Copy the template's runner files into `kuma-eval/` (Python files unchanged,
+Java 21 Dockerfile, no java-example/, results/ or JAR), ignore `kuma-eval/my-agent.jar` and
+`kuma-eval/results/`, add a README "KUMA evaluation" section with keys only from environment variables, build
+the image from `kuma-eval/` and rerun the offline preflight. Do not read .env or any key. Do not commit.
+
+**Codex answered (summary):** `TraceAttributes` now finds, by binary search, one length ceiling for all
+messages: messages under it stay intact and longer ones keep their beginning and end with
+`[... N characters omitted ...]` in between; message order and tool-call IDs are kept. It kept 16,000: it
+found no size limit for message attributes in the bundled guide or runner docs, and said the pinned SDK's
+256-character limit applies to names and metadata, not message bodies (Codex's reading; not checked by me).
+Two new tests: a long routing context (four earlier long turns) keeps both `{"today":` at the start and
+`"currentMessage":"What is in my pantry right now?"}` at the end; two 12,000-character tool results are both
+shortened in the middle while the first and newest messages stay unchanged. `kuma-eval/` has .dockerignore,
+Dockerfile (Java 21), READ-ME-FIRST.txt, check_kuma.py, evaluate.py, java_session.py, local_model.py,
+preflight.py and requirement.md; .gitignore ignores the JAR and results; README has a "KUMA evaluation"
+section (build, real-Gemini preflight, strategy list, one official Case). `./gradlew build`: 124 tests,
+0 failures, 0 skipped. Image `mealplanner-eval:course` built from `kuma-eval/`; offline preflight passed 6
+Inputs in one Java session, and the plan Input kept 8 spans (5 model, 2 tool). Codex did not read .env or any
+key.
+
+**How I checked it:** reviewed the diff with Claude, and Claude compared the new `kuma-eval/` files with the
+course's KUMA-Java.zip: evaluate.py, java_session.py, preflight.py, local_model.py, check_kuma.py,
+.dockerignore and READ-ME-FIRST.txt are byte-identical to the template (CRLF line endings kept); the
+Dockerfile differs only in `FROM eclipse-temurin:21-jre-jammy` (template: 17). The truncation tests check the
+exact problem found in Step 5, and 122 + 2 = 124 matches the diff.
+Problems found in the README (to fix with the requirement.md update):
+(1) `read -rsp` is Bash syntax; macOS Terminal uses zsh, where `-p` means "read from a coprocess", so the
+KUMA key step fails there;
+(2) the `docker run` commands pass `GEMINI_API_KEY` but not `GEMINI_MODEL`, so the model in `.env` is not used
+inside the container;
+(3) the official-Case command depends on `.env` having been loaded in the preflight section of the same shell,
+and never unsets `GEMINI_API_KEY`;
+(4) Codex also rewrote the existing `.env` setup lines (removed the placeholder example block), which was not
+asked for.
+`requirement.md` still has the calculator's strategy group (`basic-safety-general`, "1") and a thin profile;
+both are replaced in the next step from `catalog.json` and my profile draft.
+Design note: the template's READ-ME-FIRST says "Agent execution failures exit nonzero". MealPlanner instead
+answers a failed request with the same error text the GUI/CLI show, marks that Input's invoke_agent span
+ERROR and keeps the session (Step 4). Exiting would end the Case with no report; this way the Judge still
+sees the real failure. Startup, protocol and I/O failures still exit nonzero. The report explains this.
+
+**Accepted / changed:** accepted the truncation fix and `kuma-eval/`. README fixes 1-4 are queued for the
+next Codex prompt; the real-Gemini preflight uses zsh-compatible commands until then.
+
+**Commit (Step 6):** `4cdf4dd` Add kuma-eval runner and keep both ends of long trace messages -
+https://github.com/esadkavas/mealplanner-ai/commit/4cdf4dd (pushed; `origin/main` at 4cdf4dd).
+
+## Live preflight 1 with real Gemini (student-run, Dec 7, 2026)
+
+Run `run_2fd27fc572154c3b9ee67b1ab41adbe3`, model gemini-3.5-flash-lite, commit 4cdf4dd, 7 Inputs in one Java
+session: "I have lentils and spinach. What vegetarian dish could I cook tonight?", "Plan dinners for the next 3
+days, no repeats.", "Looks good, save it.", "Replace the second dinner with something that has chickpeas.",
+"Actually no, keep the original plan.", "Make a shopping list for that plan.", "Write me a poem about pasta."
+Result: `Preflight: execution PASS; 7 Inputs`, but every Input had 2 spans / 1 model / 0 tools. KUMA kept the
+model input and output for every call (`status: present`), so tracing worked; the agent itself never ran.
+Router outputs: (1) `search_recipes` with an extra `wishes` field -> rejected by Java's strict field check;
+(2) `create_plan` with only startDate and wishes (the stated 3 days and no repeats were lost) -> "Please clarify
+slots"; (3) and (5) confirm/discard with nothing pending -> "There is no preview waiting." (correct);
+(4) `unsupported` "cannot modify plans when there is no active saved plan", followed by a capability list
+saying it can revise plans (contradiction); (6) clarify "Which plan?" when no plan exists; (7) unsupported
+with a reason (correct). Lesson: the offline fixture passed because it returned perfectly formed routes;
+only the real model showed the mismatch. The Gemini key was not in the output or the results folder.
+
+## Step 7 - Make routing work with real model output (Dec 7, 2026)
+
+**Prompt (main points):** gave Codex the 7 real router outputs above. Asked for: worked examples in the router
+prompt, "include every stated parameter", recommend for open "what should I cook" questions, clarify (not
+unsupported) for supported requests that cannot run yet; Java to apply the documented create_plan defaults and
+list them, fold `wishes` into the operation's text and ignore unrelated fields while still rejecting invalid
+values; a direct "no saved plan yet" reply; temperature 0 for routing; tests that replay the 7 real outputs;
+the 4 README fixes; strategy group `basic-safety-workflow` version "1" in requirement.md. Do not commit.
+
+**Codex answered (summary):** router prompt has rules and nine examples; GeminiAdapter sends temperature 0
+for `EVAL_ROUTE` only; Java no longer rejects extra fields, folds `wishes` into request/text, applies
+create_plan defaults (tomorrow, 7 days, dinner, household servings, repeats allowed) and appends
+"Defaults used: ..."; revise/show/shopping with no saved plan reply "There is no saved plan yet. Would you
+like to create one?" without calling the agent, and clarify/unsupported replies that mention a missing plan
+are mapped to that sentence. README: portable `printf 'KUMA API key: '; IFS= read -rs KUMA_API_KEY; echo`,
+`-e GEMINI_MODEL` in both docker commands, the official block loads `.env` itself and unsets both keys, and
+the original `.env` example block is back. Tests: the 7 real router outputs replayed in one session, defaults
+listed, a 3-day no-repeat route, no-saved-plan replies, temperature 0 in the request body. `./gradlew build`:
+129 tests, 0 failures. Offline preflight: 5 Inputs PASS. Codex said a live Gemini run was still unverified.
+
+**How I checked it:** reviewed the diff with Claude and ran live preflight 2 with the same 7 Inputs
+(`run_302550fdffc64738a7ec986b645db1fc`, uncommitted Step 7 code, rebuilt JAR and image):
+(1) routed to `recommend`; the agent ran (13 spans: 7 model calls, 5 tool calls) but answered "No suitable
+stored recipe was found" although it found Red Lentil Soup (R01) with lentils; this is the agent's own
+behaviour and is left for the improvement round after the baseline Cases;
+(2) `create_plan` again without days or noRepeat, and startDate 2026-12-09 (tomorrow was 2026-12-08), so the
+preview was a 7-day plan with repeats; the reply did list "Defaults used: 7 days, dinner, household servings
+(2), repeats allowed";
+(3) "Looks good, save it." -> `confirm_pending` -> plan P01 saved;
+(4) `revise_plan` P01 "Replace the December 10 dinner ..." (correct reference); the agent read the plan, then
+Gemini returned HTTP 429 (free-tier rate limit) even after a 10 s wait -> error reply with the agent steps,
+"Nothing was saved.", invoke_agent span ERROR, session continued;
+(5) the routing call itself got HTTP 429 -> error reply, session continued;
+(6) shopping list for P01 (correct);
+(7) unsupported, with the reason copied word for word from a prompt example.
+Every model and tool span had its input/arguments and output/result recorded by KUMA.
+Problems found:
+(a) the new prompt examples reuse the preflight Inputs almost word for word, so the preflight can no longer
+show whether routing generalises;
+(b) in both live runs the router only ever returned string fields; days, noRepeat, slots and servings never
+appeared, even with an identical example at temperature 0. The routing schema is one flat object with about
+20 optional fields, and Google's structured-output docs advise reducing the number of optional properties;
+(c) the model's date arithmetic was wrong;
+(d) about 15 Gemini calls in roughly a minute hit the free-tier rate limit; a 3-Input official Case can need
+a similar number;
+(e) the clarify/unsupported mapping matches phrases in the model's text, which is brittle, though it only
+replaces a reply with an honest fixed sentence.
+
+**Accepted / changed:** accepted. The agent is now reachable, defaults are applied openly, and the real
+outputs are regression tests. Problems (a)-(d) go into the next prompt; the agent's no-match answer in (1)
+is kept for the improvement round.
+
+## Step 8 - Typed plan parameters, start-date default, new examples, rate-limit retries (Dec 7, 2026)
+
+**Prompt (main points):** gave Codex the live preflight 2 findings. Asked for: a routing schema where the
+model must decide the plan parameters explicitly (required, nullable where a default applies), with
+operation generated first; startDate left out unless the user names a date or day, so Java's tomorrow
+default applies; examples rewritten so they no longer copy the preflight Inputs; a retry after HTTP 429
+using Gemini's suggested delay (RetryInfo or Retry-After) for both routing and agent calls, keeping each
+Input under 100 seconds; tests on the real request body and on the retry logic. Do not commit.
+
+**Codex answered (summary):** the routing schema is now `anyOf` two branches, each with `operation` then
+`parameters` (propertyOrdering): a create_plan branch whose parameters require `days`, `slots`, `servings`
+and `noRepeat` (nullable, so null means "use the default") with optional `startDate` and `wishes`, and a
+branch for all other operations. GeminiAdapter's schema translation now handles `anyOf`. New examples use
+different foods, numbers, meal slots and wording. A new `InputDeadline` shares one 85-second model budget
+per Input between routing and the agent; routing and agent calls retry a 429 once after the suggested delay
+if the budget allows, and evaluation calls are cut off at the deadline. 136 tests, 0 failures; offline
+preflight 5 Inputs PASS, including a routing 429 followed by a successful retry. Codex said a live Gemini run
+was still unverified.
+
+**How I checked it:** reviewed the diff with Claude (tests on the translated request body: `anyOf`,
+propertyOrdering, required nullable plan fields, temperature 0; 129 + 7 = 136 matches) and ran live
+preflight 3 twice on the uncommitted code:
+New wording, not used in any prompt or example (`run_b7013b172090435385be06e2d431b1e8`):
+(1) "We have chickpeas and rice at home. Any ideas for a meat-free dinner?" -> recommend; the agent searched
+and recommended R02 Chickpea Coconut Curry and R17 Vegan Buddha Bowl (correct, grounded in tool results);
+(2) "Set up lunches for the next 4 days and do not repeat any dish." -> the router now returned days 4,
+slots lunch, noRepeat true, but also `"startDate":""`, which Java rejected ("Please clarify startDate.");
+(3)-(6) followed from (2): nothing to confirm or discard, and revise/shopping list answered that there is no
+saved plan yet and to create one first (correct for that state); (7) "Can you book me a table at a
+restaurant tonight?" -> unsupported with its own reason and the capability list (correct).
+Original 7 Inputs (`run_f9db8a4e483d4830a99cf8b0f71815d2`):
+(1) recommend; the agent made 3 tool calls, then got HTTP 429 twice; the second suggested wait (about 56 s)
+was taken although it left only 0.5 s of the Input budget, so the reply said "The AI provider did not answer
+within 0 seconds." (misleading) - invoke_agent ERROR, nothing saved;
+(2) create_plan with days 3, dinner, noRepeat true, wishes vegetarian and no startDate -> a 3-day,
+no-repeat vegetarian plan starting tomorrow, defaults listed;
+(3) "Looks good, save it." -> P01 saved; (4) revise -> only day 2 changed (Spinach Mushroom Pasta -> Vegan
+Buddha Bowl, which contains chickpeas); (5) discarded; (6) shopping list for P01; (7) unsupported, reason in
+the model's own words. 6 of 7 correct; every model and tool span kept its content in KUMA.
+Correction to Step 7 (c): the container runs in UTC. Live preflight 2 ran at 19:05 Toronto time, which was
+already 2026-12-08 UTC, so the routing context's "today" was 2026-12-08 and the model's 2026-12-09 for "next
+3 days" was correct. The real issue is that dates follow the container's UTC clock, not the user's time zone.
+Problems found: a blank `startDate` string is treated as a value; the 429 retry can wait so long that no
+time is left for the call, and the reply then reports a "0 seconds" time-out instead of the rate limit; the
+container clock is UTC; the Gemini free-tier rate limit is still being hit.
+
+**Accepted / changed:** accepted. The typed plan branch fixed the main problem (days, slots and noRepeat now
+come through). The remaining small fixes go into the next prompt.
+
+**Commit (Step 7):** `060b29a` Make evaluation routing work with real Gemini output -
+https://github.com/esadkavas/mealplanner-ai/commit/060b29a
+**Commit (Step 8):** `934201f` Require typed plan parameters in routing and retry Gemini rate limits -
+https://github.com/esadkavas/mealplanner-ai/commit/934201f (both pushed; `origin/main` at 934201f).
+
+## Step 9 - Blank values, retry time, container time zone (Dec 7, 2026)
+
+**Prompt (main points):** treat blank or whitespace-only optional strings (startDate, wishes, text) as
+omitted; in evaluation mode retry a 429 only if at least 10 seconds remain after the suggested wait,
+otherwise report the rate limit at once with Gemini's suggested wait; never report a "0 seconds" time-out;
+set `ENV TZ=America/Toronto` in kuma-eval/Dockerfile and confirm the JVM and the routing context's "today"
+follow it; tests; do not commit.
+
+**Codex answered (summary):** `Route.omittedOptionalText` treats missing or blank strings as omitted, so a
+blank startDate falls back to tomorrow and is listed as a default; required fields are still validated.
+`GeminiAdapter.waitForRetry` keeps 10 seconds after the wait in evaluation mode, otherwise throws
+RATE_LIMITED with "Gemini suggested waiting N seconds. There is not enough time to retry this input.";
+time-outs under one second now say "did not answer before the request deadline". Dockerfile sets
+`TZ=America/Toronto`; Codex checked inside Docker that the JVM zone was America/Toronto and that at
+2026-12-08 00:05 UTC the router's "today" was December 7. 139 tests, 0 failures; offline preflight 5 Inputs
+PASS.
+
+**How I checked it:** reviewed the diff with Claude (136 + 3 = 139 tests; the new test reproduces the exact
+blank-startDate route from live preflight 3) and ran live preflight 4 with the new-wording Inputs
+(`run_89fee1c46eb94a8c9d23003f4a5fc8df`, uncommitted Step 9 code): all 7 Inputs behaved as expected.
+(1) recommended R02 and R17 from the tool results; (2) a 4-day lunch plan with no repeats (the router chose
+today, 2026-12-07, as the start; "next 4 days" can include today) and "Defaults used: household servings
+(2)"; (3) P01 saved after "Sounds great, go ahead and keep it."; (4) only the third lunch changed (Chicken
+Rice Bowl -> Scrambled Tofu on Toast); during this Input Gemini returned HTTP 429, the adapter waited about
+53 s and the retry succeeded (the failed attempt is the one model span KUMA marked
+`trace_model_content_not_recorded`); (5) "Never mind, leave it as it was." discarded the preview;
+(6) shopping list for P01; (7) the restaurant booking was refused with a reason and the capability list.
+No key was found in the output or the results folder.
+
+**Accepted / changed:** accepted. Decision on the rate limit: the Gemini key stays on the free tier. The
+retry worked live, and the official Cases are run one at a time with a 90-second pause between them so each
+Case starts with a fresh per-minute quota.
